@@ -25,6 +25,7 @@ jobs:
       - run: pnpm lint
       - run: pnpm test
       - run: pnpm build
+      - run: pnpm check:homepage-css
 
   runtime:
     runs-on: ubuntu-latest
@@ -39,3 +40,72 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt
       - run: python -m pytest tests -q
+
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: integration
+          POSTGRES_DB: legible_test
+        options: >-
+          --health-cmd "pg_isready -U postgres -d legible_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 5432:5432
+    env:
+      DATABASE_URL: postgresql://postgres:integration@127.0.0.1:5432/legible_test
+      LEGIBLE_TEST_DATABASE_URL: postgresql://postgres:integration@127.0.0.1:5432/legible_test
+      REQUIRE_TEST_DATABASE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pnpm install --frozen-lockfile
+        working-directory: web
+      - run: python -m pip install -r requirements.txt
+        working-directory: runtime
+      - run: python migrate.py
+        working-directory: runtime
+      - run: pnpm db:migrate
+        working-directory: web
+      - run: pnpm test
+        working-directory: web
+      - name: Run runtime integration tests and reject unexpected skips
+        working-directory: runtime
+        run: |
+          python -m pytest tests -q --junitxml=results.xml
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          approved_xfails = {
+              "test_restart_preserves_original_approval[direct tool]",
+              "test_restart_preserves_original_approval[agent tool]",
+          }
+          for case in ET.parse("results.xml").iter("testcase"):
+              skipped = case.find("skipped")
+              if skipped is None:
+                  continue
+              if (
+                  case.get("classname") == "tests.test_workflow_recovery"
+                  and case.get("name") in approved_xfails
+                  and skipped.get("type") == "pytest.xfail"
+                  and skipped.get("message") == "Durable approval resume is not yet implemented"
+              ):
+                  continue
+              raise SystemExit(f"Unexpected skip: {case.get('classname')}.{case.get('name')}: {skipped.attrib}")
+          PY
