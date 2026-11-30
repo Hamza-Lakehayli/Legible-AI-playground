@@ -9,6 +9,7 @@ import { ButtonLink } from "@/components/ui/button";
 import { PlaygroundEntryLink } from "@/components/transitions/playground-entry-link";
 import { Container, Section } from "@/components/ui/layout";
 import { site } from "@/lib/site";
+import { serializeJsonLd } from "@/lib/json-ld";
 import { getOffering, getOfferings } from "@/lib/data/offerings";
 
 type Params = { params: Promise<{ slug: string }> };
@@ -77,7 +78,7 @@ async function OfferingContent({ params }: Params) {
     <>
       <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+        dangerouslySetInnerHTML={{ __html: serializeJsonLd(jsonLd) }}
       />
 
       {/* Header */}
