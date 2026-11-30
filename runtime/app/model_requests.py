@@ -4,6 +4,7 @@ import asyncio
 from typing import Any
 
 import httpx
+from langchain_core.runnables import RunnableLambda
 
 from .config import get_settings
 
@@ -16,7 +17,7 @@ class ModelRequestError(RuntimeError):
         self.attempts = attempts
 
 
-async def request_completion(body: dict[str, Any]) -> dict:
+async def _request_with_budget(body: dict[str, Any]) -> dict:
     settings = get_settings()
     if not settings.nvidia_api_key:
         raise ModelRequestError("NVIDIA_API_KEY is not configured", [])
@@ -78,3 +79,12 @@ async def request_completion(body: dict[str, Any]) -> dict:
     except httpx.RequestError:
         raise ModelRequestError("Model transport failed.", attempts) from None
     raise ModelRequestError("Model request could not be completed.", attempts)
+
+
+# Keep the provider's raw tool-call and usage fields (including invalid tool
+# arguments, which the governed loop reports) at the LangChain boundary.
+_model_request = RunnableLambda(_request_with_budget, name="nvidia_chat_completion")
+
+
+async def request_completion(body: dict[str, Any]) -> dict:
+    return await _model_request.ainvoke(body)

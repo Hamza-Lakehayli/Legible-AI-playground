@@ -190,7 +190,10 @@ async def _run_builder_worker(run_id: str, body: StartRunBody) -> None:
     try:
         await _set_status(run_id, "running")
         if body.kind == "workflow":
+            from .workflow_source import workflow_source
+
             assert body.graph is not None
+            await _emit(run_id, "workflow.source", {"python": workflow_source(body.graph, body.agents)})
             await execute_workflow(
                 run_id,
                 body.input,
@@ -282,7 +285,7 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
     pool = await _require_pool()
     async with pool.acquire() as conn:
         run = await conn.fetchrow(
-            "SELECT status FROM runtime.runs WHERE id = $1 AND workspace_id = $2::uuid",
+            "SELECT status, user_id FROM runtime.runs WHERE id = $1 AND workspace_id = $2::uuid",
             run_id,
             claims["ws"],
         )
@@ -317,10 +320,12 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
                 )
 
             for row in rows:
+                cursor = row["seq"]
+                if row["type"] == "workflow.source" and str(run["user_id"]) != claims["sub"]:
+                    continue
                 payload = row["payload"]
                 if isinstance(payload, str):
                     payload = json.loads(payload)
-                cursor = row["seq"]
                 event = {
                     "run_id": run_id,
                     "seq": row["seq"],

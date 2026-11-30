@@ -295,6 +295,7 @@ async def _invoke_tool(
     emit: EventWriter,
     set_status: StatusWriter,
     node: dict | None = None,
+    local_approval=None,
 ) -> dict:
     """Emit policy events, pause for approval when required, then run the mock."""
     await emit(
@@ -309,7 +310,8 @@ async def _invoke_tool(
     )
 
     if policy == "ask":
-        decision, edited = await _pending_approval(
+        approve = local_approval or _pending_approval
+        decision, edited = await approve(
             run_id,
             workspace_id,
             user_id,
@@ -323,6 +325,8 @@ async def _invoke_tool(
             raise ToolRejected(decision)
         if decision == "edited":
             arguments = validate_tool_arguments(tool, edited or {})
+        elif decision != "approved":
+            raise ValueError("Unknown approval decision")
         await set_status(run_id, "running")
 
     try:
@@ -356,14 +360,15 @@ async def _agent_loop(
     finalize: bool = True,
     max_tool_calls: int | None = None,
     max_duration: int | None = None,
+    local_approval=None,
 ) -> dict:
     """The governed tool-calling loop.
 
     `finalize=True` ends the *run* (status + `run.completed`); `finalize=False`
     returns the final text so a workflow can continue to the next node.
     """
-    pool: Pool | None = await get_pool()
-    if pool is None:
+    pool: Pool | None = await get_pool() if finalize else None
+    if finalize and pool is None:
         raise RuntimeError("Runtime database is not configured")
 
     policy_for = policy_for or _default_policy
@@ -475,6 +480,7 @@ async def _agent_loop(
                     emit=emit,
                     set_status=set_status,
                     node=node,
+                    **({"local_approval": local_approval} if local_approval else {}),
                 )
             except ToolRejected as exc:
                 if not finalize:

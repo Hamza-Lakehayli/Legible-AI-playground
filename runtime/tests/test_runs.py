@@ -138,7 +138,7 @@ class _Connection:
         if "FROM runtime.runs WHERE id = $1 AND workspace_id" in sql:
             run = self.runs.get(args[0])
             if run and run["workspace_id"] == args[1]:
-                return {"status": run["status"]}
+                return {"status": run["status"], "user_id": run["user_id"]}
             return None
         if "FROM runtime.runs WHERE id = $1" in sql:
             run = self.runs.get(args[0])
@@ -205,6 +205,45 @@ def _token(private_key, workspace_id: str, *, demo="governed-agent") -> str:
 
 def _auth(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
+
+
+def test_workflow_source_is_streamed_only_to_the_run_author(monkeypatch):
+    pool = _Pool()
+    key = Ed25519PrivateKey.generate()
+    public_key = _b64(key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw,
+    ))
+    workspace = str(uuid4())
+    author = _token(key, workspace)
+    teammate = _token(key, workspace)
+    monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
+    monkeypatch.setattr(runs, "get_settings", lambda: SimpleNamespace(
+        runtime_token_public_key=public_key, nvidia_model="test-model",
+    ))
+    monkeypatch.setattr("app.main.close_pool", _no_op)
+    monkeypatch.setattr("app.main.recover_interrupted_runs", _no_op)
+
+    async def finish(run_id, _task, _graph, _agents, emit, set_status):
+        await emit(run_id, "run.completed", {"output": "done"})
+        await set_status(run_id, "completed", finished=True)
+
+    monkeypatch.setattr(runs, "execute_workflow", finish)
+    with TestClient(app) as client:
+        response = client.post("/runs", headers=_auth(author), json={
+            "kind": "workflow", "input": "test",
+            "graph": {
+                "nodes": [{"id": "a", "type": "start"}, {"id": "b", "type": "end"}],
+                "edges": [{"id": "edge", "source": "a", "target": "b"}],
+            },
+        })
+        assert response.status_code == 201
+        url = f"/runs/{response.json()['run_id']}/events"
+        stream = client.get(url, headers=_auth(author))
+        assert "event: workflow.source" in stream.text
+        assert "Verbatim source modules" in stream.text
+        shared = client.get(url, headers=_auth(teammate))
+        assert "event: run.completed" in shared.text
+        assert "event: workflow.source" not in shared.text
 
 
 def test_persisted_run_stream_and_resume(monkeypatch) -> None:

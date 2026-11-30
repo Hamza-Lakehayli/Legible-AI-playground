@@ -811,8 +811,8 @@ function FlowAppInner() {
     return order;
   }, [graph.nodes, graph.edges]);
 
-  const codePreview = process.env.NEXT_PUBLIC_PLAYGROUND_CODE_PREVIEW === "true";
-  const showCode = codePreview && editorTab === "code";
+  const showCode = editorTab === "code";
+  const source = session.events.findLast((event) => event.type === "workflow.source")?.payload.python;
 
   return (
     <main id="playground-main" tabIndex={-1} aria-label="Workflow playground" className="flex h-dvh min-h-0 flex-col overflow-hidden bg-page outline-none" onFocusCapture={history.onFocusCapture} onBlurCapture={history.onBlurCapture}>
@@ -906,7 +906,6 @@ function FlowAppInner() {
         />
       </header>
 
-      {codePreview && (
         <div role="tablist" aria-label="Workflow editor" className="flex shrink-0 border-b border-line bg-surface px-3">
           {(["canvas", "code"] as const).map((tab) => (
             <button
@@ -927,12 +926,10 @@ function FlowAppInner() {
                 document.getElementById(`workflow-tab-${next}`)?.focus();
               }}
             >
-              {tab === "canvas" ? "Canvas" : "Code"}
+              {tab === "canvas" ? session.approval ? "Canvas · approval needed" : "Canvas" : "Code"}
             </button>
           ))}
         </div>
-      )}
-      {codePreview && (
         <section
           id="workflow-panel-code"
           role="tabpanel"
@@ -941,13 +938,12 @@ function FlowAppInner() {
           tabIndex={0}
           className="min-h-0 flex-1 overflow-auto p-4"
         >
-          {showCode && <CodePanel graph={graph} />}
+          {showCode && <CodePanel source={typeof source === "string" ? source : undefined} runId={session.runId} />}
         </section>
-      )}
       <div
-        id={codePreview ? "workflow-panel-canvas" : undefined}
-        role={codePreview ? "tabpanel" : undefined}
-        aria-labelledby={codePreview ? "workflow-tab-canvas" : undefined}
+        id="workflow-panel-canvas"
+        role="tabpanel"
+        aria-labelledby="workflow-tab-canvas"
         hidden={showCode}
         className="relative min-h-0 flex-1"
       >

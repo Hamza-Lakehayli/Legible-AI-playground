@@ -7,8 +7,10 @@ tool validation, and event attribution never diverge between surfaces.
 import json
 import logging
 import time
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
 
 from .db import get_pool
@@ -226,16 +228,18 @@ async def execute_workflow(
     agents: dict[str, AgentSpec],
     emit,
     set_status,
+    *,
+    local_approval=None,
 ) -> None:
     validate_graph(graph, agents)
-    workspace_id, user_id = await _load_run_scope(run_id)
-    by_id = {node.id: node for node in graph.nodes}
+    workspace_id, user_id = (
+        await _load_run_scope(run_id) if local_approval is None else ("local", "local")
+    )
     outgoing: dict[str, list[GraphEdge]] = {node.id: [] for node in graph.nodes}
     for edge in graph.edges:
         outgoing[edge.source].append(edge)
 
     start = next(node for node in graph.nodes if node.type == "start")
-    state = {"input": task_input, "last": ""}
     tokens_in = 0
     tokens_out = 0
     steps = 0
@@ -256,14 +260,21 @@ async def execute_workflow(
             },
         )
 
-    try:
-        while current is not None:
+    class State(TypedDict):
+        input: str
+        last: str
+
+    node_names = {node.id: f"step_{index}" for index, node in enumerate(graph.nodes)}
+
+    def bind_node(node: GraphNode):
+        async def run_node(state: State) -> Command:
+            nonlocal current, steps, tokens_in, tokens_out
+            current = node
             if steps >= MAX_STEPS:
                 raise TimeLimitExceeded("The workflow reached its step limit.")
             if time.monotonic() - started > MAX_WORKFLOW_SECONDS:
                 raise TimeLimitExceeded("The workflow exceeded its time limit.")
             steps += 1
-            node = current
             ref = _node_ref(node)
             await step_event(node, "entered")
             output = ""
@@ -293,6 +304,7 @@ async def execute_workflow(
                     policy_for=_spec_policy(spec),
                     node=ref,
                     finalize=False,
+                    local_approval=local_approval,
                 )
                 tokens_in += result["tokens_in"]
                 tokens_out += result["tokens_out"]
@@ -332,6 +344,7 @@ async def execute_workflow(
                     emit=emit,
                     set_status=set_status,
                     node=ref,
+                    local_approval=local_approval,
                 )
                 output = json.dumps(result)
 
@@ -363,37 +376,34 @@ async def execute_workflow(
                     raise ValueError(f"No branch matches “{branch}”.")
                 output = branch
                 await step_event(node, "completed", branch=branch, output=branch)
-                current = by_id.get(chosen.target)
-                continue
+                return Command(goto=node_names[chosen.target])
 
             elif node.type == "end":
                 output = state["last"] or state["input"]
 
             await step_event(node, "completed", output=output[:400])
-            state["last"] = output
             edges = outgoing.get(node.id, [])
             if node.type == "end":
-                current = None
+                destination = END
             elif not edges:
                 raise ValueError(
                     f"Node “{_node_label(node)}” has no outgoing edge."
                 )
             else:
-                current = by_id.get(edges[0].target)
+                destination = node_names[edges[0].target]
+            return Command(update={"last": output}, goto=destination)
 
-        pool = await get_pool()
-        if pool is None:
-            raise RuntimeError("Runtime database is not configured")
-        async with pool.acquire() as conn:
-            await conn.execute(
-                """UPDATE runtime.runs
-                   SET status = 'completed', tokens_in = $2, tokens_out = $3,
-                       ended_at = now()
-                   WHERE id = $1""",
-                run_id,
-                tokens_in,
-                tokens_out,
-            )
+        return run_node
+
+    try:
+        workflow = StateGraph(State)
+        for node in graph.nodes:
+            workflow.add_node(node_names[node.id], bind_node(node))
+        workflow.add_edge(START, node_names[start.id])
+        state = await workflow.compile().ainvoke(
+            {"input": task_input, "last": ""},
+            {"recursion_limit": MAX_STEPS + 2},
+        )
         await emit(
             run_id,
             "run.completed",
@@ -404,6 +414,20 @@ async def execute_workflow(
                 "tokens_out": tokens_out,
             },
         )
+        if local_approval is None:
+            pool = await get_pool()
+            if pool is None:
+                raise RuntimeError("Runtime database is not configured")
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    """UPDATE runtime.runs
+                       SET status = 'completed', tokens_in = $2, tokens_out = $3,
+                           ended_at = now()
+                       WHERE id = $1""",
+                    run_id,
+                    tokens_in,
+                    tokens_out,
+                )
 
     except ToolRejected as exc:
         final_status = "failed" if exc.decision == "rejected" else "expired"
@@ -453,6 +477,7 @@ async def _invoke_tool_node(
     emit,
     set_status,
     node: dict,
+    local_approval=None,
 ) -> dict:
     risk = "high" if tool == "orders.refund" else "low"
     policy = "ask" if mode == "ask" else "allow"
@@ -467,4 +492,5 @@ async def _invoke_tool_node(
         emit=emit,
         set_status=set_status,
         node=node,
+        local_approval=local_approval,
     )
