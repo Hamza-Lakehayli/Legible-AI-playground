@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { RunStateKind } from "@/components/console/run-state";
-import { createRunClient, responseError, RunCreationUncertain, type ConnectionState } from "@/lib/run-client";
+import { createRunClient, LAST_WORKFLOW_SOURCE_RUN, responseError, RunCreationUncertain, type ConnectionState } from "@/lib/run-client";
 
 export type RunEvent = {
   run_id: string;
@@ -43,6 +43,7 @@ export function useRunSession(
   const startingRef = useRef(false);
   const uncertainRef = useRef(false);
   const lastEventId = useRef(0);
+  const sourceRunId = useRef<string | null>(null);
   const controllerRef = useRef<AbortController | null>(null);
   const bodyRef = useRef(buildBody);
 
@@ -58,7 +59,9 @@ export function useRunSession(
     if (event.seq <= lastEventId.current) return;
     lastEventId.current = event.seq;
     setEvents((current) => [...current, event]);
-    if (event.type === "approval.required") {
+    if (event.type === "workflow.source") {
+      sourceRunId.current = event.run_id;
+    } else if (event.type === "approval.required") {
       const payload = event.payload;
       const nextApproval = {
         id: String(payload.approval_id),
@@ -80,6 +83,9 @@ export function useRunSession(
       setApproval(null);
       setEditedArguments("");
       setRunState(event.type === "run.completed" ? "completed" : event.type === "run.failed" ? "failed" : "expired");
+      if (sourceRunId.current === event.run_id) {
+        sessionStorage.setItem(LAST_WORKFLOW_SOURCE_RUN, event.run_id);
+      }
       sessionStorage.removeItem("legible.activeRun");
     } else if (event.type === "approval.resolved") {
       setApproval(null);
@@ -250,6 +256,7 @@ export function useRunSession(
       setRunId(null);
       setRunState(null);
       lastEventId.current = 0;
+      sourceRunId.current = null;
       try {
         if (!await retryConnection()) return;
         if (controller.signal.aborted) return;

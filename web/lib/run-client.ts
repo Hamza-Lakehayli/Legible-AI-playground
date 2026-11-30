@@ -1,6 +1,8 @@
 export type ConnectionState = "idle" | "checking" | "reachable" | "unreachable" | "uncertain";
 export type RuntimeToken = { token: string; runtimeUrl: string; expiresAt: number };
 
+export const LAST_WORKFLOW_SOURCE_RUN = "legible.lastWorkflowSourceRun";
+
 export async function responseError(response: Response): Promise<string> {
   try {
     const body = (await response.json()) as { error?: string; detail?: string };
@@ -47,6 +49,19 @@ export function createRunClient(request: typeof fetch = fetch) {
         })().finally(() => { pending = null; });
       }
       return pending;
+    },
+    async readWorkflowSource(runId: string, signal: AbortSignal): Promise<string> {
+      const auth = await this.issueToken();
+      const response = await request(
+        `${auth.runtimeUrl.replace(/\/$/, "")}/runs/${encodeURIComponent(runId)}/source`,
+        { headers: { Authorization: `Bearer ${auth.token}` }, signal, cache: "no-store" },
+      );
+      if (response.status === 401 || response.status === 403) {
+        throw new Error("Sign in again to view this run’s source.");
+      }
+      if (response.status === 404) throw new Error("This run has no available source snapshot.");
+      if (!response.ok) throw new Error("The runtime could not load the source. Try again.");
+      return response.text();
     },
     async createRun(auth: RuntimeToken, body: Record<string, unknown>): Promise<string> {
       // Never retry POST /runs: without an idempotency key a network failure
