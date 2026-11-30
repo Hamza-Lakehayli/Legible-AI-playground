@@ -5,10 +5,24 @@ export const LAST_WORKFLOW_SOURCE_RUN = "legible.lastWorkflowSourceRun";
 
 export async function responseError(response: Response): Promise<string> {
   try {
-    const body = (await response.json()) as { error?: string; detail?: string };
-    return body.error ?? body.detail ?? `Request failed (${response.status}).`;
+    const body = await response.json();
+    const message = body?.error ?? body?.detail?.message ?? body?.detail;
+    if (typeof message === "string") return message;
   } catch {
-    return `Request failed (${response.status}).`;
+    // Some upstream errors do not have JSON bodies.
+  }
+  return `Request failed (${response.status}).`;
+}
+
+export class RuntimeTokenError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+export class RunCapacityError extends Error {
+  constructor() {
+    super("Runtime is at capacity. Try again shortly.");
   }
 }
 
@@ -39,9 +53,10 @@ export function createRunClient(request: typeof fetch = fetch) {
           const response = await request("/api/playground/token", {
             method: "POST", signal: AbortSignal.timeout(10_000),
           });
-          if (!response.ok) throw new Error(await responseError(response));
+          if (!response.ok) throw new RuntimeTokenError(response.status, await responseError(response));
           const value = await response.json() as RuntimeToken;
-          if (!value.token || !value.runtimeUrl || !Number.isFinite(value.expiresAt)) {
+          if (typeof value?.token !== "string" || !value.token ||
+              typeof value.runtimeUrl !== "string" || !value.runtimeUrl || !Number.isFinite(value.expiresAt)) {
             throw new Error("Invalid runtime token response.");
           }
           cached = value;
@@ -49,6 +64,9 @@ export function createRunClient(request: typeof fetch = fetch) {
         })().finally(() => { pending = null; });
       }
       return pending;
+    },
+    invalidateToken(token?: RuntimeToken) {
+      if (!token || cached === token) cached = null;
     },
     async readWorkflowSource(runId: string, signal: AbortSignal): Promise<string> {
       const auth = await this.issueToken();
@@ -77,12 +95,16 @@ export function createRunClient(request: typeof fetch = fetch) {
         throw new RunCreationUncertain();
       }
       if (!response.ok) {
+        if (response.status === 503) {
+          const body = await response.json().catch(() => null);
+          if (body?.detail?.code === "run_capacity") throw new RunCapacityError();
+        }
         if (response.status >= 500) throw new RunCreationUncertain();
         throw new Error(await responseError(response));
       }
       try {
         const result = await response.json() as { run_id?: string };
-        if (!result.run_id) throw new Error("Missing run id");
+        if (typeof result?.run_id !== "string" || !result.run_id.trim()) throw new Error("Missing run id");
         return result.run_id;
       } catch {
         throw new RunCreationUncertain();
