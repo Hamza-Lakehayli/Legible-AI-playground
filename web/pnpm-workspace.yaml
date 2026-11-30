@@ -2,3 +2,7 @@ allowBuilds:
   esbuild: true
   sharp: false
   unrs-resolver: false
+
+overrides:
+  # The stable Drizzle Kit loader still declares the affected esbuild release.
+  "@esbuild-kit/core-utils@3.3.2>esbuild": "0.25.12"
