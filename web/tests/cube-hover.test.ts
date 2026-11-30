@@ -3,7 +3,7 @@ import {
   CUBE_TEAR_DURATION_MS,
   CUBE_TEAR_PEAK_HOLD_MS,
   CUBE_TEAR_SEED,
-  cubeHoverEnabled,
+  cubeTearEnabled,
   cubeTearProgress,
   cubeTearSlices,
   pointerInsideCube,
@@ -26,7 +26,6 @@ describe("cube hover projection", () => {
 
 describe("cube hover safeguards", () => {
   const enabled = {
-    finePointer: true,
     reducedMotion: false,
     paused: false,
     hidden: false,
@@ -35,16 +34,15 @@ describe("cube hover safeguards", () => {
   };
 
   it("allows mouse interaction only while the scene is running", () => {
-    expect(cubeHoverEnabled(enabled)).toBe(true);
-    expect(cubeHoverEnabled({ ...enabled, running: false })).toBe(false);
+    expect(cubeTearEnabled(enabled)).toBe(true);
+    expect(cubeTearEnabled({ ...enabled, running: false })).toBe(false);
   });
 
   it("disables glitches for touch, reduced motion, pause, hidden tabs, and navigation", () => {
-    expect(cubeHoverEnabled({ ...enabled, finePointer: false })).toBe(false);
-    expect(cubeHoverEnabled({ ...enabled, reducedMotion: true })).toBe(false);
-    expect(cubeHoverEnabled({ ...enabled, paused: true })).toBe(false);
-    expect(cubeHoverEnabled({ ...enabled, hidden: true })).toBe(false);
-    expect(cubeHoverEnabled({ ...enabled, transitionOwned: true })).toBe(false);
+    expect(cubeTearEnabled({ ...enabled, reducedMotion: true })).toBe(false);
+    expect(cubeTearEnabled({ ...enabled, paused: true })).toBe(false);
+    expect(cubeTearEnabled({ ...enabled, hidden: true })).toBe(false);
+    expect(cubeTearEnabled({ ...enabled, transitionOwned: true })).toBe(false);
   });
 });
 

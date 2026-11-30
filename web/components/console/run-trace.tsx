@@ -67,7 +67,10 @@ export function eventDetail(event: RunEvent): string {
     return `Decision: ${String(payload.decision)}`;
   }
   if (event.type === "tool.completed") {
-    return `${String(payload.tool)} → ${clip(JSON.stringify(payload.result))}`;
+    const tool = String(payload.tool ?? "Tool");
+    return payload.result === undefined
+      ? `${tool} → No result recorded`
+      : `${tool} → ${clip(JSON.stringify(payload.result))}`;
   }
   if (event.type === "workflow.step") {
     const label = String(payload.node_label ?? "node");

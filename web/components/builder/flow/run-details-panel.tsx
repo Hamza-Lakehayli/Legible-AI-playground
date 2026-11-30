@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { RunTrace, eventDetail } from "@/components/console/run-trace";
 import type { RunEvent } from "@/components/console/use-run-session";
 import type { RunStateKind } from "@/components/console/run-state";
+import { evaluateRefundRun } from "./run-evaluation";
 import {
   getCompletedRunOutput,
   getCompletedRunUsage,
@@ -25,12 +26,13 @@ import {
   type WorkflowStepStatus,
 } from "./run-details";
 
-type RunDetailsTab = "steps" | "output" | "usage";
+type RunDetailsTab = "steps" | "output" | "usage" | "evaluation";
 
 const tabItems: { id: RunDetailsTab; label: string }[] = [
   { id: "steps", label: "Steps" },
   { id: "output", label: "Output" },
   { id: "usage", label: "Usage" },
+  { id: "evaluation", label: "Evaluation" },
 ];
 
 const statusPresentation: Record<
@@ -578,6 +580,39 @@ export function RunDetailsPanel({
                   ? "Token totals appear when the run completes."
                   : "Run the workflow to see reported token totals."}
             </p>
+          )}
+        </div>
+
+        <div
+          id="run-details-panel-evaluation"
+          role="tabpanel"
+          aria-labelledby="run-details-tab-evaluation"
+          tabIndex={0}
+          hidden={activeTab !== "evaluation"}
+          className="max-h-[min(44dvh,24rem)] overflow-y-auto px-3 py-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+        >
+          {activeTab === "evaluation" && (
+            <>
+              <p className="px-2 py-2 text-xs text-muted">
+                Refund demo checks · expected branch: yes
+              </p>
+              <ul className="divide-y divide-line">
+                {evaluateRefundRun(events).map(({ name, verdict, evidence }) => (
+                  <li key={name}>
+                    <details className="group">
+                      <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-control px-2 text-sm focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent [&::-webkit-details-marker]:hidden">
+                        <span className="min-w-0 flex-1">{name}</span>
+                        <span className={`shrink-0 text-xs ${verdict === "Passed" ? "text-success" : verdict === "Failed" ? "text-danger" : "text-muted"}`}>
+                          {verdict}
+                        </span>
+                        <ChevronDown className="size-4 shrink-0 text-muted group-open:rotate-180" aria-hidden="true" />
+                      </summary>
+                      <p className="px-2 pb-3 text-sm/6 text-muted break-words">{evidence}</p>
+                    </details>
+                  </li>
+                ))}
+              </ul>
+            </>
           )}
         </div>
       </div>

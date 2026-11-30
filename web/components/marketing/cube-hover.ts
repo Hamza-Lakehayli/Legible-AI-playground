@@ -1,7 +1,7 @@
 import {
   CUBE_TEAR_DURATION_MS,
   CUBE_TEAR_SEED,
-  cubeHoverEnabled,
+  cubeTearEnabled,
   cubeTearProgress,
   cubeTearSlices,
   pointerInsideCube,
@@ -27,7 +27,7 @@ type CubeTear = {
   lastProgress: number;
 };
 
-/** Observe the pointer without giving a decorative background any hit targets. */
+/** Observe hover and taps without giving the decorative background hit targets. */
 export function installCubeHover(host: HTMLElement): () => void {
   const pointer = window.matchMedia("(hover: hover) and (pointer: fine)");
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -35,11 +35,11 @@ export function installCubeHover(host: HTMLElement): () => void {
   const cooldowns = new WeakMap<HTMLElement, number>();
   let hovered: HTMLElement | null = null;
   let activeTear: CubeTear | null = null;
-  let pending: { x: number; y: number; target: EventTarget | null } | null = null;
+  let pending: PointerEvent | null = null;
+  let touchStart: PointerEvent | null = null;
   let frame = 0;
 
-  const enabled = () => cubeHoverEnabled({
-    finePointer: pointer.matches,
+  const enabled = () => cubeTearEnabled({
     reducedMotion: reduced.matches,
     paused: host.dataset.cubesPaused === "true",
     hidden: document.hidden,
@@ -71,6 +71,7 @@ export function installCubeHover(host: HTMLElement): () => void {
     cancelAnimationFrame(frame);
     frame = 0;
     pending = null;
+    touchStart = null;
     hovered = null;
     finishTear();
     host.querySelectorAll<HTMLElement>("[data-cube-glitch]").forEach((element) => {
@@ -244,20 +245,14 @@ export function installCubeHover(host: HTMLElement): () => void {
     tear.frame = requestAnimationFrame(animate);
   };
 
-  const inspectPointer = () => {
-    frame = 0;
-    if (!pending || !enabled()) {
-      reset();
-      return;
-    }
-    const { x, y, target } = pending;
-    pending = null;
+  const inspectPointer = (event: PointerEvent) => {
+    const { clientX: x, clientY: y, target } = event;
+    const hover = event.pointerType === "mouse";
     // Never react through opaque sheets, header/footer, text, or an actual control.
     if (target instanceof Element && target.closest(
       ".home-sheet, header, footer, [data-home-backdrop-end], a, button, input, textarea, select, h1, h2, p",
     )) {
-      hovered = null;
-      finishTear();
+      if (hover) reset();
       return;
     }
 
@@ -271,10 +266,13 @@ export function installCubeHover(host: HTMLElement): () => void {
       return bounds !== null && pointerInsideCube(x, y, bounds);
     }) ?? null;
 
-    if (hit === hovered) return;
-    if (activeTear) finishTear();
-    hovered = hit;
+    if (hover) {
+      if (hit === hovered) return;
+      finishTear();
+      hovered = hit;
+    }
     if (!hit || performance.now() - (cooldowns.get(hit) ?? -Infinity) < 1200) return;
+    finishTear();
     const glitch = hit.querySelector<HTMLElement>("[data-cube-glitch]");
     if (!glitch || glitch.dataset.cubeGlitch === "active") return;
     cooldowns.set(hit, performance.now());
@@ -282,9 +280,31 @@ export function installCubeHover(host: HTMLElement): () => void {
   };
 
   const onPointerMove = (event: PointerEvent) => {
-    if (event.pointerType !== "mouse" || !enabled()) return;
-    pending = { x: event.clientX, y: event.clientY, target: event.target };
-    if (!frame) frame = requestAnimationFrame(inspectPointer);
+    if (event.pointerType !== "mouse" || !pointer.matches || !enabled()) return;
+    pending = event;
+    if (!frame) frame = requestAnimationFrame(() => {
+      frame = 0;
+      const event = pending;
+      pending = null;
+      if (event && enabled()) inspectPointer(event);
+    });
+  };
+  const onPointerDown = (event: PointerEvent) => {
+    if (event.pointerType === "touch") {
+      touchStart = event.isPrimary && enabled() ? event : null;
+    }
+  };
+  const onPointerUp = (event: PointerEvent) => {
+    const start = touchStart;
+    if (!start || event.pointerId !== start.pointerId) return;
+    touchStart = null;
+    if (enabled() && Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) <= 8) {
+      inspectPointer(event);
+    }
+  };
+  const cancelTap = () => { touchStart = null; };
+  const onPointerLeave = (event: PointerEvent) => {
+    if (event.pointerType === "mouse") reset();
   };
   const onOwnershipChange = () => { if (transitionIsOwned()) reset(); };
   const onVisibilityChange = () => { if (document.hidden) reset(); };
@@ -292,8 +312,11 @@ export function installCubeHover(host: HTMLElement): () => void {
   stateObserver.observe(host, { attributes: true, attributeFilter: ["data-cubes-paused", "data-space-state"] });
   const unsubscribe = subscribeTransitionOwnership(onOwnershipChange);
   window.addEventListener("pointermove", onPointerMove, { passive: true });
+  window.addEventListener("pointerdown", onPointerDown, { passive: true });
+  window.addEventListener("pointerup", onPointerUp, { passive: true });
+  window.addEventListener("pointercancel", cancelTap);
   window.addEventListener("blur", reset);
-  document.addEventListener("pointerleave", reset);
+  document.addEventListener("pointerleave", onPointerLeave);
   document.addEventListener("visibilitychange", onVisibilityChange);
   pointer.addEventListener("change", reset);
   reduced.addEventListener("change", reset);
@@ -303,8 +326,11 @@ export function installCubeHover(host: HTMLElement): () => void {
     stateObserver.disconnect();
     unsubscribe();
     window.removeEventListener("pointermove", onPointerMove);
+    window.removeEventListener("pointerdown", onPointerDown);
+    window.removeEventListener("pointerup", onPointerUp);
+    window.removeEventListener("pointercancel", cancelTap);
     window.removeEventListener("blur", reset);
-    document.removeEventListener("pointerleave", reset);
+    document.removeEventListener("pointerleave", onPointerLeave);
     document.removeEventListener("visibilitychange", onVisibilityChange);
     pointer.removeEventListener("change", reset);
     reduced.removeEventListener("change", reset);

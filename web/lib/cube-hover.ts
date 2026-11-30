@@ -48,15 +48,14 @@ export function pointerInsideCube(x: number, y: number, bounds: CubeBounds): boo
   return x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
 }
 
-export function cubeHoverEnabled(options: {
-  finePointer: boolean;
+export function cubeTearEnabled(options: {
   reducedMotion: boolean;
   paused: boolean;
   hidden: boolean;
   transitionOwned: boolean;
   running: boolean;
 }): boolean {
-  return options.finePointer && !options.reducedMotion && !options.paused &&
+  return !options.reducedMotion && !options.paused &&
     !options.hidden && !options.transitionOwned && options.running;
 }
 

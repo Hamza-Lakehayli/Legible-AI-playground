@@ -15,6 +15,20 @@ function event(
 }
 
 describe("RunDetailsPanel", () => {
+  it("renders the run details when a tool completion has no result", () => {
+    const markup = renderToStaticMarkup(createElement(RunDetailsPanel, {
+      events: [event(1, "tool.completed", { tool: "orders.refund" })],
+      runId: "run-1",
+      runState: "running",
+      busy: false,
+      error: null,
+      nodeIds: new Set<string>(),
+      onShowNode: vi.fn(),
+    }));
+
+    expect(markup).toContain("No result recorded");
+  });
+
   it("starts on concise, collapsed steps and keeps output and usage in separate tabs", () => {
     const events = [
       event(1, "workflow.step", {
