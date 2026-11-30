@@ -1,4 +1,4 @@
-import { pgSchema, pgTable, text, timestamp, integer, boolean, jsonb, uuid, uniqueIndex } from "drizzle-orm/pg-core";
+import { pgSchema, text, timestamp, integer, boolean, jsonb, uuid, uniqueIndex } from "drizzle-orm/pg-core";
 
 /**
  * Web schema — written by the Next.js app only (spec: "two schemas with
