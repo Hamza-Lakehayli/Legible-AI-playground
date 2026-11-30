@@ -68,6 +68,7 @@ import { BuilderEdge, type BuilderEdgeData } from "./flow/edge";
 import { NodePicker } from "./flow/node-picker";
 import { NodeInspector } from "./flow/inspector";
 import { RunDock } from "./flow/run-dock";
+import { CodePanel } from "./flow/code-panel";
 import { WorkflowSwitcher } from "./workflow-switcher";
 import { useGraphHistory } from "./use-graph-history";
 import { duplicateNode } from "@/lib/builder/editing";
@@ -155,6 +156,7 @@ function FlowAppInner() {
   const [runFocusNodeId, setRunFocusNodeId] = useState<string | null>(null);
   const [picker, setPicker] = useState<Picker>(null);
   const [outlineOpen, setOutlineOpen] = useState(false);
+  const [editorTab, setEditorTab] = useState<"canvas" | "code">("canvas");
   const [runInput, setRunInput] = useState(DEFAULT_WORKFLOW_INPUT);
   const [notice, setNotice] = useState<string | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
@@ -809,6 +811,9 @@ function FlowAppInner() {
     return order;
   }, [graph.nodes, graph.edges]);
 
+  const codePreview = process.env.NEXT_PUBLIC_PLAYGROUND_CODE_PREVIEW === "true";
+  const showCode = codePreview && editorTab === "code";
+
   return (
     <main id="playground-main" tabIndex={-1} aria-label="Workflow playground" className="flex h-dvh min-h-0 flex-col overflow-hidden bg-page outline-none" onFocusCapture={history.onFocusCapture} onBlurCapture={history.onBlurCapture}>
       <header className="z-[60] flex min-h-14 shrink-0 flex-wrap items-center gap-2.5 border-b border-line bg-surface px-3 py-2">
@@ -901,7 +906,51 @@ function FlowAppInner() {
         />
       </header>
 
-      <div className="relative min-h-0 flex-1">
+      {codePreview && (
+        <div role="tablist" aria-label="Workflow editor" className="flex shrink-0 border-b border-line bg-surface px-3">
+          {(["canvas", "code"] as const).map((tab) => (
+            <button
+              key={tab}
+              id={`workflow-tab-${tab}`}
+              type="button"
+              role="tab"
+              aria-selected={editorTab === tab}
+              aria-controls={`workflow-panel-${tab}`}
+              tabIndex={editorTab === tab ? 0 : -1}
+              className={`min-h-11 border-b-2 px-4 text-sm font-medium focus-visible:outline-2 focus-visible:outline-accent ${editorTab === tab ? "border-accent text-ink" : "border-transparent text-muted"}`}
+              onClick={() => setEditorTab(tab)}
+              onKeyDown={(event) => {
+                if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                event.preventDefault();
+                const next = event.key === "Home" ? "canvas" : event.key === "End" ? "code" : tab === "canvas" ? "code" : "canvas";
+                setEditorTab(next);
+                document.getElementById(`workflow-tab-${next}`)?.focus();
+              }}
+            >
+              {tab === "canvas" ? "Canvas" : "Code"}
+            </button>
+          ))}
+        </div>
+      )}
+      {codePreview && (
+        <section
+          id="workflow-panel-code"
+          role="tabpanel"
+          aria-labelledby="workflow-tab-code"
+          hidden={!showCode}
+          tabIndex={0}
+          className="min-h-0 flex-1 overflow-auto p-4"
+        >
+          {showCode && <CodePanel graph={graph} />}
+        </section>
+      )}
+      <div
+        id={codePreview ? "workflow-panel-canvas" : undefined}
+        role={codePreview ? "tabpanel" : undefined}
+        aria-labelledby={codePreview ? "workflow-tab-canvas" : undefined}
+        hidden={showCode}
+        className="relative min-h-0 flex-1"
+      >
         <div ref={flowCanvasRef} className="flow-canvas absolute inset-0">
           <ReactFlow<FlowNode, FlowEdge>
             nodes={flowNodes}
