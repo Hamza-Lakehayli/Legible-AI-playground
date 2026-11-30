@@ -6,3 +6,5 @@ allowBuilds:
 overrides:
   # The stable Drizzle Kit loader still declares the affected esbuild release.
   "@esbuild-kit/core-utils@3.3.2>esbuild": "0.25.12"
+  # Update the lint suite together within eslint-config-next's declared range.
+  "eslint-config-next@16.4.6>typescript-eslint": "8.73.0"
