@@ -57,12 +57,10 @@ import {
   getServerGraphDraftSnapshot,
   importBundle,
   loadSavedGraphs,
-  saveGraphDraft,
-  saveGraphs,
   subscribeSavedGraphs,
   subscribeDrafts,
 } from "@/lib/builder/store";
-import { persistWorkflowTransition, renameWorkflow, resolveWorkflowById } from "@/lib/builder/workflow-actions";
+import { renameWorkflow, resolveWorkflowById } from "@/lib/builder/workflow-actions";
 import { BuilderNodeCard, type BuilderNodeData } from "./flow/nodes";
 import { BuilderEdge, type BuilderEdgeData } from "./flow/edge";
 import { NodePicker } from "./flow/node-picker";
@@ -71,6 +69,7 @@ import { RunDock } from "./flow/run-dock";
 import { CodePanel } from "./flow/code-panel";
 import { WorkflowSwitcher } from "./workflow-switcher";
 import { useGraphHistory } from "./use-graph-history";
+import { useWorkflowPersistence } from "./use-workflow-persistence";
 import { duplicateNode } from "@/lib/builder/editing";
 import { usePlaygroundEntry } from "@/components/transitions/playground-entry-provider";
 
@@ -160,9 +159,7 @@ function FlowAppInner() {
   const [runInput, setRunInput] = useState(DEFAULT_WORKFLOW_INPUT);
   const [notice, setNotice] = useState<string | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
-  const [draftStorageError, setDraftStorageError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
-  const [savedGraph, setSavedGraph] = useState<WorkflowSpec | null>(null);
+  const persistence = useWorkflowPersistence(graph, draftResolved);
 
   // Drag positions live outside the spec while a drag is in flight, so
   // autosave/validation/outline only run once, on drop.
@@ -221,17 +218,6 @@ function FlowAppInner() {
     };
   }, [requestId, draftResolved, viewportInitialized, nodesInitialized, measurementVersion, graph.nodes, signalReady]);
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      if (saveGraphDraft(graph)) {
-        setDraftStorageError(null);
-      } else {
-        setDraftStorageError("This workflow draft could not be saved in this browser. Check browser storage and try again.");
-      }
-    }, 500);
-    return () => window.clearTimeout(timer);
-  }, [graph]);
-
   const validation = useMemo(() => validateWorkflowDetails(graph), [graph]);
   const issues = validation.errors;
   const invalidIds = useMemo(() => new Set(validation.nodeErrors.keys()), [validation]);
@@ -286,9 +272,8 @@ function FlowAppInner() {
         ...current,
         edges: current.edges.map((edge) => edge.id === id ? { ...edge, label } : edge),
       }));
-      setSaved(false);
     },
-    [setGraph, setSaved],
+    [setGraph],
   );
 
   const flowEdges = useMemo<FlowEdge[]>(
@@ -487,9 +472,8 @@ function FlowAppInner() {
       setRunFocusNodeId(null);
       setSelection({ kind: "node", id: node.id });
       setPicker(null);
-      setSaved(false);
     },
-    [setGraph, setSaved, setSelection, setPicker, setRunFocusNodeId],
+    [setGraph, setSelection, setPicker, setRunFocusNodeId],
   );
 
   const insertOnEdge = useCallback(
@@ -547,9 +531,8 @@ function FlowAppInner() {
           node.id === id ? { ...node, label } : node,
         ),
       }));
-      setSaved(false);
     },
-    [setGraph, setSaved],
+    [setGraph],
   );
 
   const updateNodeConfig = useCallback(
@@ -567,9 +550,8 @@ function FlowAppInner() {
           return { ...node, config: next };
         }),
       }));
-      setSaved(false);
     },
-    [setGraph, setSaved],
+    [setGraph],
   );
 
   /** The agent config card lives inside the node, so patches merge into it. */
@@ -589,9 +571,8 @@ function FlowAppInner() {
             : node,
         ),
       }));
-      setSaved(false);
     },
-    [setGraph, setSaved],
+    [setGraph],
   );
 
   const deleteSelection = useCallback(() => {
@@ -628,8 +609,6 @@ function FlowAppInner() {
     setSelection(null);
     setPicker(null);
     setDragPositions(new Map());
-    setSaved(false);
-    setSavedGraph(null);
     window.requestAnimationFrame(() => {
       void fitView({ padding: 0.28 });
     });
@@ -641,13 +620,7 @@ function FlowAppInner() {
       setNotice("Finish or resolve the active run before switching workflows.");
       return false;
     }
-    const result = persistWorkflowTransition(
-      graph,
-      next,
-      loadSavedGraphs(),
-      saveGraphs,
-      saveGraphDraft,
-    );
+    const result = persistence.transition(next);
     if (!result.ok) {
       setStorageError(
         result.reason === "workflows"
@@ -658,7 +631,6 @@ function FlowAppInner() {
     }
 
     setStorageError(null);
-    setDraftStorageError(null);
     setNotice("Current workflow saved on this browser.");
     resetCanvasForWorkflow(next);
     return true;
@@ -681,10 +653,7 @@ function FlowAppInner() {
     const renamed = renameWorkflow(graph, name);
     if (!renamed) return false;
     setGraph(renamed);
-    setSaved(false);
-    setSavedGraph(null);
     setStorageError(null);
-    setDraftStorageError(null);
     setNotice("Workflow name updated.");
     return true;
   }
@@ -705,19 +674,8 @@ function FlowAppInner() {
   }
 
   function save() {
-    const next = [
-      ...loadSavedGraphs().filter((item) => item.id !== graph.id),
-      { ...graph, updatedAt: new Date().toISOString() },
-    ];
-    if (!saveGraphs(next)) {
-      setStorageError("This workflow could not be saved in this browser. Check browser storage and try again.");
-      return;
-    }
     setStorageError(null);
-    setDraftStorageError(null);
-    setSavedGraph(graph);
-    setSaved(true);
-    setNotice("Workflow saved in this browser. Export to keep a copy outside it.");
+    setNotice(persistence.save() ? "Workflow saved in this browser. Export to keep a copy outside it." : null);
   }
 
   function onExport() {
@@ -751,13 +709,7 @@ function FlowAppInner() {
       setNotice("Finish or resolve the active run before importing a different workflow.");
       return;
     }
-    const transition = persistWorkflowTransition(
-      graph,
-      selected,
-      result.graphs,
-      saveGraphs,
-      saveGraphDraft,
-    );
+    const transition = persistence.transition(selected, result.graphs);
     if (!transition.ok) {
       setStorageError(
         transition.reason === "workflows"
@@ -767,7 +719,6 @@ function FlowAppInner() {
       return;
     }
     setStorageError(null);
-    setDraftStorageError(null);
     if (selected.id !== graph.id) resetCanvasForWorkflow(selected);
     setNotice(
       `Imported ${result.added} workflow${result.added === 1 ? "" : "s"}${
@@ -819,6 +770,7 @@ function FlowAppInner() {
       <header className="z-[60] flex min-h-14 shrink-0 flex-wrap items-center gap-2.5 border-b border-line bg-surface px-3 py-2">
         <Link
           href="/"
+          onNavigate={() => persistence.flushDraft()}
           className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[4px] px-2 text-[13px] font-medium text-ink transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
         >
           <ArrowLeft className="size-3.5" aria-hidden />
@@ -833,10 +785,10 @@ function FlowAppInner() {
           onCreateFromTemplate={() => createWorkflow("refund")}
           onRename={onRenameWorkflow}
         />
-        {saved && savedGraph === graph ? <Badge variant="success">Saved</Badge> : null}
-        {storageError || draftStorageError ? (
+        {persistence.saved ? <Badge variant="success">Saved</Badge> : null}
+        {storageError || persistence.error ? (
           <p role="alert" className="max-w-56 text-xs text-danger">
-            {storageError ?? draftStorageError}
+            {storageError ?? persistence.error}
           </p>
         ) : null}
         {notice ? (
@@ -1084,7 +1036,6 @@ function FlowAppInner() {
             setGraph((current) => ({ ...current, nodes: [...current.nodes, copy] }));
             setRunFocusNodeId(null);
             setSelection({ kind: "node", id: copy.id });
-            setSaved(false);
           }}
         />
 
