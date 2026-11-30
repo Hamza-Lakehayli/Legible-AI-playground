@@ -444,7 +444,7 @@ def test_workflow_decision_follows_matching_branch(monkeypatch) -> None:
         [
             _node("start", "start", "Start"),
             _node("ask", "llm", "Draft", prompt="{{input}}"),
-            _node("check", "decision", "Approved?", mode="contains", value="approved"),
+            _node("check", "decision", "Approved?", mode="contains", value="approved", trueLabel="  yes  "),
             _node("yes", "end", "Done"),
             _node("no", "end", "Rejected"),
         ],
@@ -539,7 +539,7 @@ def test_workflow_step_budget_fails_cleanly(monkeypatch) -> None:
 
     async def fake_completion(_messages, *, tools=True, **_kwargs):
         return {
-            "choices": [{"message": {"content": "again"}}],
+            "choices": [{"message": {"content": "go again"}}],
             "usage": {},
         }
 
@@ -556,10 +556,12 @@ def test_workflow_step_budget_fails_cleanly(monkeypatch) -> None:
     graph = _graph(
         [
             _node("start", "start", "Start"),
+            _node("check", "decision", mode="contains", value="go", trueLabel="loop", falseLabel="done"),
             _node("loop", "llm", "Loop", prompt="{{input}}"),
             _node("end", "end", "End"),
         ],
-        [_edge("start", "loop"), _edge("loop", "start"), _edge("start", "end")],
+        [_edge("start", "check"), _edge("check", "loop", "loop"),
+         _edge("loop", "check"), _edge("check", "end", "done")],
     )
 
     asyncio.run(builder.execute_workflow(run_id, "go", graph, {}, emit, set_status))
@@ -663,3 +665,28 @@ def test_graph_validation_reports_structural_problems() -> None:
     with pytest.raises(ValueError) as exc:
         builder.validate_graph(graph, {})
     assert "Every branch" in str(exc.value)
+
+
+@pytest.mark.parametrize(("edges", "error"), [
+    ([_edge("start", "branch"), _edge("branch", "end", "yes")], "needs a “no” branch"),
+    ([_edge("start", "branch"), _edge("branch", "end", "yes"),
+      {**_edge("branch", "end", " YES "), "id": "second"}], "duplicate branch labels"),
+    ([_edge("start", "branch"), {**_edge("branch", "end", "default"), "id": "start-branch"}], "Edge ids must be unique"),
+    ([_edge("start", "branch"), _edge("start", "end"), _edge("branch", "end", "default")], "exactly one outgoing"),
+    ([_edge("start", "branch")], "unreachable from Start"),
+])
+def test_validation_rejects_ambiguous_or_incomplete_routes(edges, error):
+    graph = _graph([_node("start", "start"), _node("branch", "decision", mode="contains"),
+                    _node("end", "end")], edges)
+    with pytest.raises(ValueError, match=error):
+        builder.validate_graph(graph, {})
+
+
+def test_decision_default_and_always_routes():
+    nodes = [_node("start", "start"), _node("branch", "decision", mode="equals"), _node("end", "end")]
+    builder.validate_graph(_graph(nodes, [_edge("start", "branch"), _edge("branch", "end", " DEFAULT ")]), {})
+    nodes[1] = _node("branch", "decision", mode="always", trueLabel="   ")
+    builder.validate_graph(_graph(nodes, [_edge("start", "branch"), _edge("branch", "end", " YES ")]), {})
+    nodes[1] = _node("branch", "decision", mode="unknown")
+    with pytest.raises(ValueError, match="unknown mode"):
+        builder.validate_graph(_graph(nodes, [_edge("start", "branch"), _edge("branch", "end", "default")]), {})

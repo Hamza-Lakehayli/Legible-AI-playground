@@ -93,15 +93,17 @@ def test_copied_agent_workflow_runs_model_tools_and_branch(tmp_path, monkeypatch
         "nodes": [
             {"id": "start", "type": "start"},
             {"id": "agent", "type": "agent", "config": {"agentId": "triage"}},
-            {"id": "branch", "type": "decision", "config": {"mode": "contains", "value": "refund"}},
+            {"id": "branch", "type": "decision", "config": {
+                "mode": "contains", "value": "refund", "trueLabel": "  refund  ", "falseLabel": " ",
+            }},
             {"id": "summary", "type": "llm", "config": {"prompt": "Summarize: {{last}}"}},
             {"id": "end", "type": "end"},
         ],
         "edges": [
             {"id": "a", "source": "start", "target": "agent"},
             {"id": "b", "source": "agent", "target": "branch"},
-            {"id": "c", "source": "branch", "target": "summary", "label": "yes"},
-            {"id": "d", "source": "branch", "target": "end", "label": "no"},
+            {"id": "c", "source": "branch", "target": "summary", "label": " REFUND "},
+            {"id": "d", "source": "branch", "target": "end", "label": " DEFAULT "},
             {"id": "e", "source": "summary", "target": "end"},
         ],
     })

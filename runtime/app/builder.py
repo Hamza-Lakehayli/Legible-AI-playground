@@ -121,6 +121,9 @@ def validate_graph(graph: WorkflowGraph, agents: dict[str, AgentSpec]) -> None:
     if not ends:
         errors.append("The workflow needs at least one End node.")
 
+    edge_ids = [edge.id for edge in graph.edges]
+    if len(edge_ids) != len(set(edge_ids)):
+        errors.append("Edge ids must be unique.")
     for edge in graph.edges:
         if edge.source not in known:
             errors.append(f"Edge {edge.id} starts at a missing node.")
@@ -146,14 +149,27 @@ def validate_graph(graph: WorkflowGraph, agents: dict[str, AgentSpec]) -> None:
                 errors.append(f"Node “{node.label or node.id}” is unreachable from Start.")
 
     for node in graph.nodes:
-        if node.type == "end" and outgoing.get(node.id):
-            errors.append(f"End node “{node.label or node.id}” cannot have outgoing edges.")
+        name = node.label or node.id
+        branches = outgoing.get(node.id, [])
+        if node.type == "end":
+            if branches:
+                errors.append(f"End node “{name}” cannot have outgoing edges.")
+        elif node.type != "decision" and len(branches) != 1:
+            errors.append(f"Node “{name}” must have exactly one outgoing edge.")
         if node.type == "decision":
-            branches = outgoing.get(node.id, [])
-            if not branches:
-                errors.append(f"Decision “{node.label or node.id}” needs at least one branch.")
-            if any(not (edge.label or "").strip() for edge in branches):
-                errors.append(f"Every branch out of “{node.label or node.id}” needs a label.")
+            mode = _decision_mode(node.config)
+            labels = [_normalize_branch(edge.label) for edge in branches]
+            if mode not in {"always", "contains", "equals"}:
+                errors.append(f"Decision “{name}” has an unknown mode.")
+            if "" in labels:
+                errors.append(f"Every branch out of “{name}” needs a label.")
+            if len(labels) != len(set(labels)):
+                errors.append(f"Decision “{name}” has duplicate branch labels.")
+            if "default" not in labels:
+                for matched in (True,) if mode == "always" else (True, False):
+                    label = _normalize_branch(_branch_label(node.config, matched))
+                    if label not in labels:
+                        errors.append(f"Decision “{name}” needs a “{label}” branch or a “default”.")
         if node.type == "agent":
             agent_id = str(node.config.get("agentId") or "")
             if agent_id not in agents:
@@ -243,8 +259,22 @@ def _render_template(template: str, state: dict[str, str]) -> str:
     )
 
 
+def _decision_mode(config: dict[str, Any]) -> str:
+    mode = config.get("mode")
+    return "always" if mode is None else str(mode)
+
+
+def _normalize_branch(label: str | None) -> str:
+    return (label or "").strip().lower()
+
+
+def _branch_label(config: dict[str, Any], matched: bool) -> str:
+    configured = config.get("trueLabel" if matched else "falseLabel")
+    return ("" if configured is None else str(configured).strip()) or ("yes" if matched else "no")
+
+
 def _decision_matches(config: dict[str, Any], last: str) -> bool:
-    mode = str(config.get("mode") or "always")
+    mode = _decision_mode(config)
     value = str(config.get("value") or "")
     text = last.lower()
     if mode == "always":
@@ -403,31 +433,9 @@ async def execute_workflow(
 
             elif node.type == "decision":
                 matched = _decision_matches(node.config, state["last"])
-                branch = str(
-                    node.config.get("trueLabel" if matched else "falseLabel")
-                    or ("yes" if matched else "no")
-                )
-                edges = outgoing.get(node.id, [])
-                chosen = next(
-                    (
-                        edge
-                        for edge in edges
-                        if (edge.label or "").strip().lower() == branch.lower()
-                    ),
-                    None,
-                )
-                if chosen is None:
-                    chosen = next(
-                        (
-                            edge
-                            for edge in edges
-                            if (edge.label or "").strip().lower() == "default"
-                        ),
-                        None,
-                    )
-                if chosen is None:
-                    raise ValueError(f"No branch matches “{branch}”.")
-                output = branch
+                branch = _branch_label(node.config, matched)
+                edges = {_normalize_branch(edge.label): edge for edge in outgoing[node.id]}
+                chosen = edges.get(_normalize_branch(branch)) or edges["default"]
                 await step_event(node, "completed", branch=branch, output=branch)
                 return Command(goto=node_names[chosen.target])
 
@@ -438,10 +446,6 @@ async def execute_workflow(
             edges = outgoing.get(node.id, [])
             if node.type == "end":
                 destination = END
-            elif not edges:
-                raise ValueError(
-                    f"Node “{_node_label(node)}” has no outgoing edge."
-                )
             else:
                 destination = node_names[edges[0].target]
             return Command(update={"last": output}, goto=destination)
