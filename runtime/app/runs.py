@@ -375,30 +375,42 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
     last_event_id = request.headers.get("last-event-id", "0")
     try:
         cursor = int(last_event_id)
-        if cursor < 0:
+        if not 0 <= cursor <= 2_147_483_647:
             raise ValueError
     except ValueError:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid Last-Event-ID")
 
     async def stream() -> AsyncIterator[str]:
         nonlocal cursor
+        next_keep_alive = 0.0
         while True:
             if await request.is_disconnected():
                 return
             async with pool.acquire() as conn:
                 rows = await conn.fetch(
-                    """SELECT seq, type, payload, created_at
-                       FROM runtime.run_events
-                       WHERE run_id = $1 AND seq > $2
-                       ORDER BY seq""",
+                    """SELECT r.status, e.seq, e.type, e.payload, e.created_at
+                       FROM runtime.runs AS r
+                       LEFT JOIN LATERAL (
+                           SELECT seq, type, payload, created_at FROM runtime.run_events
+                           WHERE run_id = r.id AND seq > $2 ORDER BY seq LIMIT 100
+                       ) AS e ON true
+                       WHERE r.id = $1 ORDER BY e.seq""",
                     run_id,
                     cursor,
                 )
-                current = await conn.fetchval(
-                    "SELECT status FROM runtime.runs WHERE id = $1",
-                    run_id,
-                )
-
+            if not rows:
+                return
+            if rows[0]["seq"] is None:
+                current = rows[0]["status"]
+                if current in _TERMINAL:
+                    yield f"event: stream.end\ndata: {json.dumps({'status': current})}\n\n"
+                    return
+                now = time.monotonic()
+                if now >= next_keep_alive:
+                    next_keep_alive = now + 15
+                    yield ": keep-alive\n\n"
+                await asyncio.sleep(0.5)
+                continue
             for row in rows:
                 cursor = row["seq"]
                 if row["type"] == "workflow.source" and str(run["user_id"]) != claims["sub"]:
@@ -417,12 +429,6 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
                     f"id: {cursor}\nevent: {row['type']}\n"
                     f"data: {json.dumps(event, separators=(',', ':'))}\n\n"
                 )
-            if current in _TERMINAL and not rows:
-                yield "event: stream.end\ndata: {}\n\n"
-                return
-            if not rows:
-                yield ": keep-alive\n\n"
-                await asyncio.sleep(0.5)
 
     return StreamingResponse(
         stream(),

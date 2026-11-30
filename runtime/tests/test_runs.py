@@ -214,13 +214,14 @@ class _Connection:
         if sql.startswith("SELECT id FROM runtime.runs WHERE status IN"):
             return [{"id": run_id} for run_id, run in self.runs.items()
                     if run["status"] in {"queued", "running", "waiting"}]
-        if "FROM runtime.run_events" in sql:
+        if "LEFT JOIN LATERAL" in sql:
             run_id, after_seq = args
+            state = self.runs[run_id]["status"]
             return [
-                event
+                {**event, "status": state}
                 for event in self.events.get(run_id, [])
                 if event["seq"] > after_seq
-            ]
+            ][:100] or [{"seq": None, "status": state}]
         raise AssertionError(f"Unexpected fetch: {sql}")
 
 
@@ -506,6 +507,50 @@ def test_terminal_transition_is_atomic_and_idempotent(monkeypatch):
         finally:
             await pool.execute("DELETE FROM runtime.runs WHERE id = $1", run_id)
             await pool.close()
+
+    asyncio.run(scenario())
+
+
+def test_stream_drains_batches_and_observes_terminal_commit_after_empty_poll(monkeypatch):
+    pool = _Pool()
+    run_id = "run_stream"
+    workspace, user = str(uuid4()), str(uuid4())
+    pool.connection.runs[run_id] = {"workspace_id": workspace, "user_id": user, "status": "running"}
+    monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
+    monkeypatch.setattr(runs, "_claims_from_request", lambda request: {"ws": workspace, "sub": user})
+    request = SimpleNamespace(headers={}, is_disconnected=lambda: _async_value(False))
+    reads = []
+    fetch = pool.connection.fetch
+    fetchval = pool.connection.fetchval
+
+    async def fetch_and_commit(sql, *args):
+        reads.append(args[1])
+        snapshot = await fetch(sql, *args)
+        if len(reads) == 1:
+            for i in range(1, 205):
+                await runs._insert_event(pool.connection, run_id, "message.delta", {"text": str(i)})
+            await runs.finish_run(run_id, "completed", {})
+        return snapshot
+
+    async def reject_split_read(sql, *args):
+        if sql == "SELECT status FROM runtime.runs WHERE id = $1":
+            raise AssertionError("Idle poll must read status and events together")
+        return await fetchval(sql, *args)
+
+    monkeypatch.setattr(pool.connection, "fetch", fetch_and_commit)
+    monkeypatch.setattr(pool.connection, "fetchval", reject_split_read)
+
+    async def scenario():
+        response = await runs.run_events(run_id, request)
+        frames = [frame async for frame in response.body_iterator]
+        assert frames[0] == ": keep-alive\n\n"
+        assert len(frames) == 207
+        assert frames[-2].startswith("id: 205\nevent: run.completed")
+        assert frames[-1] == 'event: stream.end\ndata: {"status": "completed"}\n\n'
+        assert reads == [0, 0, 100, 200, 205]
+        request.headers["last-event-id"] = "205"
+        reopened = await runs.run_events(run_id, request)
+        assert [frame async for frame in reopened.body_iterator] == [frames[-1]]
 
     asyncio.run(scenario())
 
