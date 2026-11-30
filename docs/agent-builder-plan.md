@@ -55,6 +55,13 @@ https://docs.langchain.com/oss/python/langchain/models#reasoning. An
 OpenAI-compatible endpoint alone does not guarantee preservation of third-party
 reasoning fields; use and verify provider-specific adapters where necessary.
 
+### Follow-up: runnable Code tab
+
+After the LangChain/LangGraph migration reaches workflow parity, add a **Code**
+tab to the canvas so users can view and copy the Python version of their current
+workflow and run it locally. See the [Code export plan](plans/playground-code-export.md)
+for scope, implementation order, and acceptance checks.
+
 ---
 
 Reworks the playground around **two builders** with a chooser as the entry
