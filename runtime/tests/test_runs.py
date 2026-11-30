@@ -129,10 +129,9 @@ class _Connection:
                 decided_by=decided_by,
             )
         elif "UPDATE runtime.approvals SET status = 'expired'" in sql:
-            if "run_id = ANY" in sql:
-                run_ids = args[0]
+            if "run_id = $1" in sql:
                 for approval in self.approvals.values():
-                    if approval["run_id"] in run_ids and approval["status"] == "pending":
+                    if approval["run_id"] == args[0] and approval["status"] == "pending":
                         approval["status"] = "expired"
             else:
                 self.approvals[args[0]]["status"] = "expired"
@@ -186,6 +185,8 @@ class _Connection:
 
     async def fetchrow(self, query, *args):
         sql = " ".join(query.split())
+        if "FROM runtime.workflow_checkpoints" in sql:
+            return None
         if sql.startswith("SELECT status, worker_id FROM runtime.runs"):
             run = self.runs.get(args[0])
             return {"status": run["status"], "worker_id": run.get("worker_id")} if run else None
@@ -225,7 +226,7 @@ class _Connection:
 
     async def fetch(self, query, *args):
         sql = " ".join(query.split())
-        if sql.startswith("SELECT id FROM runtime.runs WHERE status IN"):
+        if sql.startswith("SELECT r.id FROM runtime.runs r"):
             return [{"id": run_id} for run_id, run in self.runs.items()
                     if run["status"] in {"queued", "running", "waiting"}]
         if "LEFT JOIN LATERAL" in sql:

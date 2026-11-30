@@ -92,20 +92,8 @@ jobs:
           python - <<'PY'
           import xml.etree.ElementTree as ET
 
-          approved_xfails = {
-              "test_restart_preserves_original_approval[direct tool]",
-              "test_restart_preserves_original_approval[agent tool]",
-          }
           for case in ET.parse("results.xml").iter("testcase"):
               skipped = case.find("skipped")
-              if skipped is None:
-                  continue
-              if (
-                  case.get("classname") == "tests.test_workflow_recovery"
-                  and case.get("name") in approved_xfails
-                  and skipped.get("type") == "pytest.xfail"
-                  and skipped.get("message") == "Durable approval resume is not yet implemented"
-              ):
-                  continue
-              raise SystemExit(f"Unexpected skip: {case.get('classname')}.{case.get('name')}: {skipped.attrib}")
+              if skipped is not None:
+                  raise SystemExit(f"Unexpected skip: {case.get('classname')}.{case.get('name')}: {skipped.attrib}")
           PY

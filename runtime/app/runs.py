@@ -226,34 +226,58 @@ async def finish_run(run_id: str, outcome: str, payload: dict, *, owner: UUID | 
         raise TerminalWriteError(f"Could not record terminal outcome for {run_id}") from exc
 
 
-async def recover_interrupted_runs() -> None:
-    """Fail persisted work that lost its in-process model context at restart."""
+async def _fail_interrupted_locked(conn: Any, run_id: str, *, invalid: bool = False) -> None:
+    await conn.execute(
+        "UPDATE runtime.approvals SET status = 'expired' WHERE run_id = $1 AND status = 'pending'",
+        run_id,
+    )
+    await _finish_locked(conn, run_id, "failed", {
+        "code": "invalid_checkpoint" if invalid else "runtime_restarted",
+        "message": "The saved workflow could not be restored." if invalid else
+                   "The runtime restarted before this run completed.",
+    })
+
+
+async def recover_interrupted_runs(*, include_pending: bool = True) -> None:
+    """Reconcile durable waits and fail interrupted work that cannot be resumed."""
     pool = await get_pool()
     if pool is None:
         return
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            run_ids = await conn.fetch(
-                """SELECT id FROM runtime.runs WHERE status IN ('queued', 'running', 'waiting')
-                   AND (worker_id IS NULL OR lease_until IS NULL OR lease_until <= clock_timestamp())
-                   ORDER BY id FOR UPDATE"""
+    cursor = ""
+    while True:
+        async with pool.acquire() as conn:
+            candidates = await conn.fetch(
+                """SELECT r.id FROM runtime.runs r
+                   WHERE r.id > $1 AND r.status IN ('queued', 'running', 'waiting')
+                     AND (r.worker_id IS NULL OR r.lease_until IS NULL OR r.lease_until <= clock_timestamp())
+                     AND ($2 OR r.status <> 'waiting' OR r.worker_id IS NOT NULL OR NOT EXISTS (
+                         SELECT 1 FROM runtime.workflow_checkpoints c JOIN runtime.approvals a
+                             ON a.id = c.approval_id AND a.run_id = c.run_id
+                         WHERE c.run_id = r.id AND c.version = 1 AND c.claimed_at IS NULL
+                           AND a.status = 'pending' AND a.expires_at > clock_timestamp()
+                     ))
+                   ORDER BY r.id LIMIT 32""",
+                cursor, include_pending,
             )
-            if run_ids:
-                await conn.execute(
-                    """UPDATE runtime.approvals SET status = 'expired'
-                       WHERE run_id = ANY($1::text[]) AND status = 'pending'""",
-                    [row["id"] for row in run_ids],
-                )
-                for row in run_ids:
-                    await _finish_locked(
-                        conn,
-                        row["id"],
-                        "failed",
-                        {
-                            "code": "runtime_restarted",
-                            "message": "The runtime restarted before this run completed.",
-                        },
-                    )
+        if not candidates:
+            return
+        for row in candidates:
+            try:
+                await _dispatch_workflow_resume(row["id"], reconcile=True)
+            except Exception:
+                logger.exception("Could not reconcile run: %s", row["id"])
+        cursor = candidates[-1]["id"]
+        if len(candidates) < 32:
+            return
+
+
+async def reconcile_runs_periodically() -> None:
+    while True:
+        await asyncio.sleep(5)
+        try:
+            await recover_interrupted_runs(include_pending=False)
+        except Exception:
+            logger.exception("Could not scan for interrupted runs")
 
 
 def _failure_payload(exc: Exception) -> dict:
@@ -372,7 +396,7 @@ def _load_continuation(row: Any) -> WorkflowContinuation:
             raise ValueError("Prepared call does not match the saved approval")
         validate_tool_arguments(prepared.tool, prepared.arguments)
         if node.type == "agent" and agent is not None:
-            spec = snapshot.agents[node.config["agentId"]]
+            spec = snapshot.agents[str(node.config["agentId"])]
             call = agent.calls[agent.next_index - 1]
             if (
                 call["id"] != agent.call_id or _tool_id(call["function"]["name"]) != prepared.tool
@@ -388,24 +412,69 @@ def _load_continuation(row: Any) -> WorkflowContinuation:
         raise InvalidWorkflowCheckpoint("Workflow checkpoint could not be restored") from exc
 
 
-async def _claim_workflow_resume(run_id: str):
+async def _lock_workflow_wait(conn: Any, run_id: str, reconcile: bool):
+    run = await conn.fetchrow("SELECT status, worker_id FROM runtime.runs WHERE id = $1 FOR UPDATE", run_id)
+    if not run or run["status"] in _TERMINAL:
+        return None
+    if run["status"] != "waiting" or run["worker_id"] is not None:
+        if reconcile:
+            live = await conn.fetchval(
+                "SELECT worker_id IS NOT NULL AND lease_until > clock_timestamp() FROM runtime.runs WHERE id = $1",
+                run_id,
+            )
+            if not live:
+                await _fail_interrupted_locked(conn, run_id)
+        return None
+
+    row = await conn.fetchrow(
+        """SELECT c.snapshot, c.version, c.claimed_at, a.id, a.tool, a.status, a.arguments,
+                  a.expires_at <= clock_timestamp() AS due
+           FROM runtime.workflow_checkpoints c JOIN runtime.approvals a
+             ON a.id = c.approval_id AND a.run_id = c.run_id
+           WHERE c.run_id = $1 FOR UPDATE OF a""",
+        run_id,
+    )
+    if row is None:
+        if reconcile:
+            await _fail_interrupted_locked(conn, run_id)
+        return None
+    try:
+        if row["claimed_at"] is not None:
+            raise InvalidWorkflowCheckpoint("Checkpoint has already been consumed")
+        snapshot = _load_continuation(row)
+        approval_status = row["status"]
+        arguments = None
+        if approval_status in {"edited", "approved"}:
+            try:
+                arguments = validate_tool_arguments(snapshot.prepared.tool, json.loads(row["arguments"]))
+            except (ValueError, TypeError) as exc:
+                raise InvalidWorkflowCheckpoint("Invalid saved approval arguments") from exc
+        elif approval_status not in {"rejected", "expired", "pending"}:
+            raise InvalidWorkflowCheckpoint("Unknown approval decision")
+    except InvalidWorkflowCheckpoint:
+        if not reconcile:
+            raise
+        await _fail_interrupted_locked(conn, run_id, invalid=True)
+        return None
+
+    if approval_status == "pending":
+        if not reconcile or not row["due"]:
+            return None
+        await conn.execute(
+            "UPDATE runtime.approvals SET status = 'expired' WHERE id = $1", row["id"],
+        )
+    return row["id"], snapshot, arguments
+
+
+async def _claim_workflow_resume(run_id: str, *, reconcile: bool = False):
     pool = await _require_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
-            run = await conn.fetchrow("SELECT status, worker_id FROM runtime.runs WHERE id = $1 FOR UPDATE", run_id)
-            if not run or run["status"] != "waiting" or run["worker_id"] is not None:
+            wait = await _lock_workflow_wait(conn, run_id, reconcile)
+            if wait is None:
                 return None
-            row = await conn.fetchrow(
-                """SELECT c.snapshot, c.version, c.claimed_at, a.id, a.tool, a.status
-                   FROM runtime.workflow_checkpoints c JOIN runtime.approvals a
-                     ON a.id = c.approval_id AND a.run_id = c.run_id
-                   WHERE c.run_id = $1 FOR UPDATE OF a""",
-                run_id,
-            )
-            if row is None or row["status"] == "pending" or row["claimed_at"] is not None:
-                return None
-            snapshot = _load_continuation(row)
-            approval = await claim_resume(conn, run_id, row["id"])
+            approval_id, snapshot, arguments = wait
+            approval = await claim_resume(conn, run_id, approval_id)
             if approval is None:
                 return None
             decision = approval["decision"]
@@ -423,10 +492,6 @@ async def _claim_workflow_resume(run_id: str):
                 })
                 return None
 
-            try:
-                arguments = validate_tool_arguments(prepared.tool, json.loads(approval["arguments"]))
-            except (ValueError, TypeError) as exc:
-                raise InvalidWorkflowCheckpoint("Invalid saved approval arguments") from exc
             existing = await conn.fetchval(
                 """SELECT result FROM runtime.workflow_tool_executions
                    WHERE run_id = $1 AND execution_key = $2""",
@@ -461,8 +526,8 @@ def _schedule_worker(worker, run_id: str, body, owner: UUID) -> None:
     task.add_done_callback(_tasks.discard)
 
 
-async def _dispatch_workflow_resume(run_id: str) -> None:
-    claimed = await _claim_workflow_resume(run_id)
+async def _dispatch_workflow_resume(run_id: str, *, reconcile: bool = False) -> None:
+    claimed = await _claim_workflow_resume(run_id, reconcile=reconcile)
     if claimed is None:
         return
     owner, snapshot, result = claimed
