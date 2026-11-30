@@ -9,6 +9,50 @@ from .config import get_settings
 
 _APP = Path(__file__).resolve().parent
 
+_LOCAL_REQUIREMENTS = """\
+annotated-types==0.8.0
+anyio==4.16.0
+asyncpg==0.32.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+distro==1.9.0
+h11==0.16.0
+httpcore==1.0.9
+httpcore2==2.17.0
+httpx==0.29.0
+httpx2==2.17.0
+idna==3.20
+jsonpatch==1.48
+jsonpointer==3.12
+langchain-core==1.8.5
+langchain-protocol==0.0.22
+langgraph==1.2.24
+langgraph-checkpoint==4.3.2
+langgraph-prebuilt==1.1.3
+langgraph-sdk==0.4.14
+langsmith==0.16.3
+orjson==3.13.0
+ormsgpack==1.13.1
+packaging==26.4
+pydantic==2.14.4
+pydantic-settings==2.16.3
+pydantic-core==2.50.5
+python-dotenv==1.2.4
+PyYAML==6.0.4
+requests==2.34.2
+requests-toolbelt==1.0.0
+sniffio==1.3.1
+tenacity==9.2.1
+truststore==0.10.5
+typing-inspection==0.4.5
+typing-extensions==4.16.0
+urllib3==2.8.0
+uuid-utils==0.20.0
+websockets==17.4
+xxhash==4.1.0
+zstandard==0.25.0
+"""
+
 
 @lru_cache
 def _workflow_modules() -> str:
@@ -33,7 +77,7 @@ def workflow_source(graph: WorkflowGraph, agents: dict[str, AgentSpec]) -> str:
     }, indent=2)
     manifest = "\n".join(f"    {line!r}" for line in spec.splitlines(keepends=True))
     return f'''# Legible workflow snapshot. Python 3.13.
-# Install: python -m pip install langgraph==1.2.24 langchain-core==1.8.5 "pydantic-settings>=2.6" "asyncpg>=0.30" "httpx>=0.28"
+# Print pinned dependencies: python workflow.py --requirements
 # Set NVIDIA_API_KEY in your environment. Tools use seeded mock data only.
 import asyncio
 import json
@@ -41,6 +85,8 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
+
+REQUIREMENTS = {_LOCAL_REQUIREMENTS!r}
 
 MANIFEST = (
 {manifest}
@@ -103,6 +149,9 @@ async def run_local():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--requirements"]:
+        print(REQUIREMENTS, end="")
+        raise SystemExit(0)
     with TemporaryDirectory(prefix="legible-workflow-") as directory:
         for path, source in MODULES.items():
             file = Path(directory, path)

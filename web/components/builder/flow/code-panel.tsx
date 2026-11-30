@@ -76,17 +76,27 @@ export function CodePanel({ source, runId, starting }: {
       </div>
       <p className="text-sm text-muted">
         This snapshot uses the run’s workflow and Python modules. Edits to the canvas
-        appear here after a new run. The local launcher asks for input and approvals in the terminal.
+        appear here after a new run. Local input, provider configuration, and model responses can differ.
       </p>
       <p role="status" className="text-sm text-muted">{feedback?.source === python ? feedback.message : ""}</p>
       <details className="rounded-panel border border-line px-3">
         <summary className="cursor-pointer py-3 text-sm font-medium">Run locally</summary>
         <p className="text-sm text-muted">
-          Use Python 3.13, activate a virtual environment, and follow the install
-          command at the top of the copied script. Set your own NVIDIA_API_KEY for model calls.
+          Save the copied code as <code>workflow.py</code> and use Python 3.13.
+          Set your own <code>NVIDIA_API_KEY</code> for model calls. Set
+          <code> NVIDIA_BASE_URL</code> only if you use a different compatible endpoint.
+          The launcher prompts for input and approvals. The tools are mocks.
         </p>
-        <pre className="overflow-x-auto py-3 text-xs">{`python -m venv .venv\npython workflow.py`}</pre>
-        <p className="pb-3 text-sm text-muted">Save the copied code as workflow.py before running the final command.</p>
+        <p className="pt-3 text-xs font-medium">Windows PowerShell</p>
+        <pre className="overflow-x-auto py-3 text-xs">{`py -3.13 -m venv .venv
+.\\.venv\\Scripts\\python.exe workflow.py --requirements | Set-Content -Encoding ascii requirements.txt
+.\\.venv\\Scripts\\python.exe -m pip install -r requirements.txt
+.\\.venv\\Scripts\\python.exe workflow.py`}</pre>
+        <p className="pt-3 text-xs font-medium">macOS / Linux</p>
+        <pre className="overflow-x-auto py-3 text-xs">{`python3.13 -m venv .venv
+.venv/bin/python workflow.py --requirements > requirements.txt
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python workflow.py`}</pre>
       </details>
       <pre tabIndex={0} aria-label="Generated Python" className="overflow-x-auto rounded-panel border border-line bg-surface p-4 text-xs/6"><code>{python}</code></pre>
     </div>

@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +11,10 @@ import pytest
 from app import builder
 from app.builder import AgentSpec, WorkflowGraph
 from app.workflow_source import workflow_source
+
+
+def _export_python():
+    return os.environ.get("LEGIBLE_EXPORT_PYTHON", sys.executable)
 
 
 @pytest.mark.parametrize(("answer", "exit_code"), [("y", 0), ("n", 1)])
@@ -41,7 +46,7 @@ def test_copied_workflow_runs_with_local_approval(tmp_path, answer, exit_code):
     assert snapshot["MODULES"]["app/builder.py"] == Path(builder.__file__).read_text(encoding="utf-8")
 
     result = subprocess.run(
-        [sys.executable, str(script)],
+        [_export_python(), str(script)],
         cwd=tmp_path,
         input=f"Refund order 4821\n{answer}\n",
         capture_output=True,
@@ -103,6 +108,12 @@ def test_copied_agent_workflow_runs_model_tools_and_branch(tmp_path, monkeypatch
     agent = AgentSpec(name="Triage", system_prompt="Use mock tools.", tools=["orders.refund"])
     script = tmp_path / "workflow.py"
     script.write_text(workflow_source(graph, {"triage": agent}), encoding="utf-8")
+    requirements = subprocess.run(
+        [_export_python(), str(script), "--requirements"],
+        cwd=tmp_path, capture_output=True, text=True, check=True, timeout=10,
+    ).stdout.splitlines()
+    assert "langgraph==1.2.24" in requirements
+    assert all("==" in line for line in requirements)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         monkeypatch.setenv("NVIDIA_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
@@ -111,7 +122,7 @@ def test_copied_agent_workflow_runs_model_tools_and_branch(tmp_path, monkeypatch
         worker.start()
         try:
             result = subprocess.run(
-                [sys.executable, str(script)],
+                [_export_python(), str(script)],
                 cwd=tmp_path, input="Review refund\n y\n",
                 capture_output=True, text=True, timeout=30,
             )
