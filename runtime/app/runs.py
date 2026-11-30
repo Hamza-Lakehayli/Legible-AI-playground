@@ -80,6 +80,16 @@ def _claims_from_request(request: Request, expected_demo: str | None = None) -> 
     return claims
 
 
+def _runs_per_day(claims: dict) -> int:
+    if "limits" not in claims:
+        return 15
+    limits = claims["limits"]
+    value = limits.get("runs_per_day") if isinstance(limits, dict) else None
+    if type(value) is not int or not 1 <= value <= 60:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "invalid run limits")
+    return value
+
+
 async def _insert_event(conn: Any, run_id: str, event_type: str, payload: dict) -> dict:
     exists = await conn.fetchval(
         "SELECT id FROM runtime.runs WHERE id = $1 FOR UPDATE",
@@ -223,6 +233,7 @@ async def _run_builder_worker(run_id: str, body: StartRunBody) -> None:
 @router.post("/runs", status_code=status.HTTP_201_CREATED)
 async def start_run(request: Request) -> dict:
     claims = _claims_from_request(request, expected_demo="governed-agent")
+    _runs_per_day(claims)
     try:
         body = StartRunBody.model_validate(await request.json())
     except (ValueError, ValidationError) as exc:

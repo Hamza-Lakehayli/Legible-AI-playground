@@ -8,11 +8,32 @@ from uuid import uuid4
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import pytest
 
 from app import runs
 from app.main import app
+
+
+@pytest.mark.parametrize(("claims", "expected"), [
+    ({}, 15),
+    ({"limits": {"runs_per_day": 1}}, 1),
+    ({"limits": {"runs_per_day": 15}}, 15),
+    ({"limits": {"runs_per_day": 60}}, 60),
+])
+def test_read_signed_run_limits(claims, expected):
+    assert runs._runs_per_day(claims) == expected
+
+
+@pytest.mark.parametrize("limits", [
+    None, {}, [], {"runs_per_day": True}, {"runs_per_day": "15"},
+    {"runs_per_day": 15.0}, {"runs_per_day": 0}, {"runs_per_day": 61},
+])
+def test_reject_malformed_signed_run_limits(limits):
+    with pytest.raises(HTTPException) as error:
+        runs._runs_per_day({"limits": limits})
+    assert error.value.status_code == 403
 
 
 class _Acquire:

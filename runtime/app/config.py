@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     nvidia_model: str = "nvidia/nemotron-3-ultra-550b-a55b"
     fallback_model: str | None = None
     model_request_budget_seconds: float = Field(default=60, gt=0, le=600)
+    max_active_runs: int = Field(default=8, ge=1, le=100)
 
     redis_url: str | None = None
     allowed_origin: str = "http://localhost:3000"
