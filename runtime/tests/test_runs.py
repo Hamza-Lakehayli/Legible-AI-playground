@@ -1,9 +1,11 @@
 import asyncio
 import base64
 import json
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from cryptography.hazmat.primitives import serialization
@@ -11,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import pytest
+import asyncpg
 
 from app import runs
 from app.main import app
@@ -100,6 +103,12 @@ class _Connection:
                     "created_at": datetime.now(timezone.utc),
                 }
             )
+        elif sql.startswith("UPDATE runtime.runs SET status = $2, ended_at = now()"):
+            run_id, outcome, tokens_in, tokens_out = args
+            self.runs[run_id]["status"] = outcome
+            for key, value in (("tokens_in", tokens_in), ("tokens_out", tokens_out)):
+                if value is not None:
+                    self.runs[run_id][key] = value
         elif sql.startswith("UPDATE runtime.runs SET status = $2"):
             run_id, run_status, _finished = args
             self.runs[run_id]["status"] = run_status
@@ -202,13 +211,9 @@ class _Connection:
 
     async def fetch(self, query, *args):
         sql = " ".join(query.split())
-        if sql.startswith("UPDATE runtime.runs SET status = 'failed'"):
-            active = []
-            for run_id, run in self.runs.items():
-                if run["status"] in {"queued", "running", "waiting"}:
-                    run["status"] = "failed"
-                    active.append({"id": run_id})
-            return active
+        if sql.startswith("SELECT id FROM runtime.runs WHERE status IN"):
+            return [{"id": run_id} for run_id, run in self.runs.items()
+                    if run["status"] in {"queued", "running", "waiting"}]
         if "FROM runtime.run_events" in sql:
             run_id, after_seq = args
             return [
@@ -329,10 +334,9 @@ def test_persisted_run_stream_and_resume(monkeypatch) -> None:
         ),
     )
 
-    async def fake_agent(run_id, _task_input, emit, set_status):
+    async def fake_agent(run_id, _task_input, emit, set_status, *, finish):
         await emit(run_id, "message.delta", {"text": "Order checked."})
-        await set_status(run_id, "completed", finished=True)
-        await emit(run_id, "run.completed", {"tokens_in": 3, "tokens_out": 4})
+        await finish(run_id, "completed", {"tokens_in": 3, "tokens_out": 4})
 
     monkeypatch.setattr(runs, "execute_governed_agent", fake_agent)
     monkeypatch.setattr("app.main.close_pool", _no_op)
@@ -460,6 +464,51 @@ def test_restart_marks_active_runs_failed_and_expires_approvals(monkeypatch) -> 
     assert pool.connection.runs["run_interrupted"]["status"] == "failed"
     assert pool.connection.approvals["approval_interrupted"]["status"] == "expired"
     assert pool.connection.events["run_interrupted"][0]["payload"]["code"] == "runtime_restarted"
+
+
+def test_terminal_transition_is_atomic_and_idempotent(monkeypatch):
+    url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Set LEGIBLE_TEST_DATABASE_URL to a migrated disposable database")
+    if urlsplit(url).path != "/legible_test":
+        raise RuntimeError("Run transition tests require a disposable database named legible_test")
+
+    async def scenario():
+        pool = await asyncpg.create_pool(url, min_size=2, max_size=2)
+        run_id = f"terminal_{uuid4().hex}"
+        monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
+        try:
+            await pool.execute(
+                """INSERT INTO runtime.runs (id, workspace_id, user_id, demo, status)
+                   VALUES ($1, $2, $3, 'governed-agent', 'running')""",
+                run_id, uuid4(), uuid4(),
+            )
+            insert_event = runs._insert_event
+
+            async def fail_after_insert(*args):
+                await insert_event(*args)
+                raise RuntimeError("fixture: fail inside terminal transaction")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(runs, "_insert_event", fail_after_insert)
+                with pytest.raises(runs.TerminalWriteError):
+                    await runs.finish_run(run_id, "completed", {"tokens_in": 7})
+            assert await pool.fetchval("SELECT status FROM runtime.runs WHERE id = $1", run_id) == "running"
+            assert not await pool.fetchval("SELECT count(*) FROM runtime.run_events WHERE run_id = $1", run_id)
+
+            await asyncio.gather(*(
+                runs.finish_run(run_id, "completed", {"tokens_in": 7}) for _ in range(2)
+            ))
+            await runs.finish_run(run_id, "failed", {})
+            row = await pool.fetchrow("SELECT status, tokens_in, ended_at FROM runtime.runs WHERE id = $1", run_id)
+            assert row["status"] == "completed" and row["tokens_in"] == 7 and row["ended_at"]
+            events = await pool.fetch("SELECT type FROM runtime.run_events WHERE run_id = $1", run_id)
+            assert [event["type"] for event in events] == ["run.completed"]
+        finally:
+            await pool.execute("DELETE FROM runtime.runs WHERE id = $1", run_id)
+            await pool.close()
+
+    asyncio.run(scenario())
 
 
 def test_agent_time_limit_persists_a_terminal_failure(monkeypatch) -> None:

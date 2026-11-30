@@ -23,7 +23,7 @@ from .builder import (
 )
 from .config import get_settings
 from .db import get_pool
-from .demos.governed_agent import execute_governed_agent
+from .demos.governed_agent import TerminalWriteError, execute_governed_agent
 
 router = APIRouter()
 _tasks: set[asyncio.Task[None]] = set()
@@ -172,6 +172,32 @@ async def _set_status(run_id: str, run_status: str, *, finished: bool = False) -
         )
 
 
+async def _finish_locked(conn: Any, run_id: str, outcome: str, payload: dict) -> None:
+    await _insert_event(conn, run_id, f"run.{outcome}", payload)
+    await conn.execute(
+        """UPDATE runtime.runs SET status = $2, ended_at = now(),
+                  tokens_in = coalesce($3::integer, tokens_in),
+                  tokens_out = coalesce($4::integer, tokens_out)
+           WHERE id = $1""",
+        run_id, outcome, payload.get("tokens_in"), payload.get("tokens_out"),
+    )
+
+
+async def finish_run(run_id: str, outcome: str, payload: dict) -> None:
+    try:
+        pool = await _require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                current = await conn.fetchval(
+                    "SELECT status FROM runtime.runs WHERE id = $1 FOR UPDATE", run_id,
+                )
+                if current is None or current in _TERMINAL:
+                    return
+                await _finish_locked(conn, run_id, outcome, payload)
+    except Exception as exc:
+        raise TerminalWriteError(f"Could not record terminal outcome for {run_id}") from exc
+
+
 async def recover_interrupted_runs() -> None:
     """Fail persisted work that lost its in-process model context at restart."""
     pool = await get_pool()
@@ -180,9 +206,8 @@ async def recover_interrupted_runs() -> None:
     async with pool.acquire() as conn:
         async with conn.transaction():
             run_ids = await conn.fetch(
-                """UPDATE runtime.runs SET status = 'failed', ended_at = now()
-                   WHERE status IN ('queued', 'running', 'waiting')
-                   RETURNING id"""
+                """SELECT id FROM runtime.runs WHERE status IN ('queued', 'running', 'waiting')
+                   ORDER BY id FOR UPDATE"""
             )
             if run_ids:
                 await conn.execute(
@@ -191,10 +216,10 @@ async def recover_interrupted_runs() -> None:
                     [row["id"] for row in run_ids],
                 )
                 for row in run_ids:
-                    await _insert_event(
+                    await _finish_locked(
                         conn,
                         row["id"],
-                        "run.failed",
+                        "failed",
                         {
                             "code": "runtime_restarted",
                             "message": "The runtime restarted before this run completed.",
@@ -213,18 +238,15 @@ def _failure_payload(exc: Exception) -> dict:
 async def _run_worker(run_id: str, task_input: str) -> None:
     try:
         await _set_status(run_id, "running")
-        await execute_governed_agent(run_id, task_input, _emit, _set_status)
+        await execute_governed_agent(run_id, task_input, _emit, _set_status, finish=finish_run)
     except asyncio.CancelledError:
         raise
+    except TerminalWriteError:
+        logger.exception("Could not persist outcome for run: %s", run_id)
     except Exception as exc:
         logger.exception("Governed-agent run failed: %s", run_id)
         try:
-            await _emit(
-                run_id,
-                "run.failed",
-                _failure_payload(exc),
-            )
-            await _set_status(run_id, "failed", finished=True)
+            await finish_run(run_id, "failed", _failure_payload(exc))
         except Exception:
             logger.exception("Could not persist failure for run: %s", run_id)
 

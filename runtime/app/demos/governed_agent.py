@@ -14,7 +14,6 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import uuid4
 
-from asyncpg import Pool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..config import get_settings
@@ -22,6 +21,7 @@ from ..db import get_pool
 
 EventWriter = Callable[[str, str, dict], Awaitable[dict]]
 StatusWriter = Callable[..., Awaitable[None]]
+TerminalWriter = Callable[[str, str, dict], Awaitable[None]]
 
 _MAX_TOOL_CALLS = 8
 _MAX_DURATION_SECONDS = 180
@@ -38,6 +38,21 @@ class ToolRejected(Exception):
 
 class TimeLimitExceeded(Exception):
     """The agent loop ran out of its wall-clock budget."""
+
+
+class TerminalWriteError(Exception):
+    """A terminal write did not return successfully."""
+
+
+async def _finish(
+    run_id: str, outcome: str, payload: dict, emit: EventWriter,
+    set_status: StatusWriter, finish: TerminalWriter | None,
+) -> None:
+    if finish is not None:
+        await finish(run_id, outcome, payload)
+    else:
+        await emit(run_id, f"run.{outcome}", payload)
+        await set_status(run_id, outcome, finished=True)
 
 
 class OrderLookup(BaseModel):
@@ -361,16 +376,13 @@ async def _agent_loop(
     max_tool_calls: int | None = None,
     max_duration: int | None = None,
     local_approval=None,
+    finish: TerminalWriter | None = None,
 ) -> dict:
     """The governed tool-calling loop.
 
     `finalize=True` ends the *run* (status + `run.completed`); `finalize=False`
     returns the final text so a workflow can continue to the next node.
     """
-    pool: Pool | None = await get_pool() if finalize else None
-    if finalize and pool is None:
-        raise RuntimeError("Runtime database is not configured")
-
     policy_for = policy_for or _default_policy
     allowed_tools = {
         _tool_id(schema["function"]["name"])
@@ -417,20 +429,10 @@ async def _agent_loop(
                     "tokens_in": tokens_in,
                     "tokens_out": tokens_out,
                 }
-            async with pool.acquire() as conn:
-                await conn.execute(
-                    """UPDATE runtime.runs
-                       SET status = 'completed', tokens_in = $2, tokens_out = $3,
-                           ended_at = now()
-                       WHERE id = $1""",
-                    run_id,
-                    tokens_in,
-                    tokens_out,
-                )
-            await emit(
-                run_id,
-                "run.completed",
+            await _finish(
+                run_id, "completed",
                 {"tokens_in": tokens_in, "tokens_out": tokens_out},
+                emit, set_status, finish,
             )
             return {"text": content, "tokens_in": tokens_in, "tokens_out": tokens_out}
 
@@ -502,18 +504,17 @@ async def _agent_loop(
                 if not finalize:
                     raise
                 final_status = "failed" if exc.decision == "rejected" else "expired"
-                await emit(
+                await _finish(
                     run_id,
-                    "run.failed" if exc.decision == "rejected" else "run.expired",
+                    final_status,
                     _attributed(
                         {
                             "code": exc.decision,
                             "message": "The requested action was not executed.",
                         },
                         node,
-                    ),
+                    ), emit, set_status, finish,
                 )
-                await set_status(run_id, final_status, finished=True)
                 return {
                     "text": "",
                     "tokens_in": tokens_in,
@@ -549,6 +550,8 @@ async def execute_governed_agent(
     task_input: str,
     emit: EventWriter,
     set_status: StatusWriter,
+    *,
+    finish: TerminalWriter | None = None,
 ) -> None:
     if len(task_input) > 5000:
         raise ValueError("input exceeds the run limit")
@@ -565,14 +568,14 @@ async def execute_governed_agent(
             user_id=user_id,
             emit=emit,
             set_status=set_status,
+            finish=finish,
         )
     except TimeLimitExceeded:
-        await emit(
+        await _finish(
             run_id,
-            "run.failed",
+            "failed",
             {
                 "code": "time_limit",
                 "message": "The run exceeded its execution time limit.",
-            },
+            }, emit, set_status, finish,
         )
-        await set_status(run_id, "failed", finished=True)
