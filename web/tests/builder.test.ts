@@ -118,8 +118,8 @@ describe("validateWorkflow", () => {
         edge("d", "e2", "reject"),
       ],
     });
-    expect(errors.some((error) => error.includes("no “yes” branch"))).toBe(true);
-    expect(errors.some((error) => error.includes("no “no” branch"))).toBe(true);
+    expect(errors.some((error) => error.includes("needs a “yes” branch"))).toBe(true);
+    expect(errors.some((error) => error.includes("needs a “no” branch"))).toBe(true);
   });
 
   it("accepts a default branch for the false side", () => {
@@ -129,16 +129,16 @@ describe("validateWorkflow", () => {
         node("d", "decision", "Check", {
           mode: "contains",
           value: "refund",
-          trueLabel: "yes",
-          falseLabel: "no",
+          trueLabel: "  yes ",
+          falseLabel: " ",
         }),
         node("e1", "end", "End yes"),
         node("e2", "end", "End other"),
       ],
       edges: [
         edge("a", "d"),
-        edge("d", "e1", "yes"),
-        edge("d", "e2", "default"),
+        edge("d", "e1", " YES "),
+        edge("d", "e2", " DEFAULT "),
       ],
     });
     expect(errors).toEqual([]);
@@ -186,12 +186,47 @@ describe("validateWorkflow", () => {
     const errors = validateWorkflow({
       nodes: [
         node("a", "start", "Start"),
+        node("d", "decision", "Continue?", { mode: "contains" }),
         node("b", "llm", "Loop", { prompt: "{{last}}" }),
         node("c", "end", "End"),
       ],
-      edges: [edge("a", "b"), edge("b", "a"), edge("a", "c")],
+      edges: [edge("a", "d"), edge("d", "b", "yes"), edge("b", "d"), edge("d", "c", "no")],
     });
     expect(errors).toEqual([]);
+  });
+
+  it("accepts an always decision with only its true route or a default", () => {
+    const nodes = [node("start", "start"), node("branch", "decision", "Check", { trueLabel: " " }), node("end", "end")];
+    for (const label of [" YES ", " DEFAULT "]) {
+      expect(validateWorkflow({ nodes, edges: [edge("start", "branch"), edge("branch", "end", label)] })).toEqual([]);
+    }
+  });
+
+  it("flags duplicate routing, fan-out and unknown modes while keeping the draft readable", () => {
+    const graph = {
+      ...TEMPLATE_WORKFLOW,
+      nodes: [node("start", "start"), node("branch", "decision", "Check", { mode: "legacy" }), node("end", "end")],
+      edges: [edge("start", "branch"), edge("start", "end"), edge("branch", "end", "yes"), edge("branch", "end", " YES ")],
+    };
+    expect(workflowSchema.safeParse(graph).success).toBe(true);
+    expect(validateWorkflow(graph)).toEqual(expect.arrayContaining([
+      "Edge ids must be unique.",
+      "Node “start” must have exactly one outgoing edge.",
+      "Decision “Check” has an unknown mode.",
+      "Decision “Check” has duplicate branch labels.",
+    ]));
+  });
+
+  it("blocks oversized drafts at run time while keeping them readable", () => {
+    const graph = {
+      ...TEMPLATE_WORKFLOW,
+      nodes: Array.from({ length: 41 }, (_, i) => node(`node-${i}`, "end")),
+      edges: Array.from({ length: 81 }, (_, i) => ({ ...edge("node-0", "node-1"), id: `edge-${i}` })),
+    };
+    expect(workflowSchema.safeParse(graph).success).toBe(true);
+    expect(validateWorkflow(graph)).toEqual(expect.arrayContaining([
+      "A run supports at most 40 nodes.", "A run supports at most 80 edges.",
+    ]));
   });
 });
 

@@ -82,7 +82,7 @@ export const nodeConfigSchema = z
     tool: z.enum(TOOL_IDS).optional(),
     arguments: z.record(z.string(), z.unknown()).optional(),
     approval: z.enum(["ask", "auto"]).optional(),
-    mode: z.enum(["always", "contains", "equals"]).optional(),
+    mode: z.string().optional(),
     value: z.string().max(400).optional(),
     trueLabel: z.string().max(40).optional(),
     falseLabel: z.string().max(40).optional(),
@@ -111,8 +111,9 @@ export const workflowSchema = z.object({
   // Lenient: the header field must survive being cleared mid-edit; the
   // UI falls back to "Untitled workflow" for display.
   name: z.string().max(80).default(""),
-  nodes: z.array(workflowNodeSchema).max(40),
-  edges: z.array(workflowEdgeSchema).max(80),
+  // Larger and partially wired drafts stay editable; run limits are below.
+  nodes: z.array(workflowNodeSchema),
+  edges: z.array(workflowEdgeSchema),
   createdAt: z.string().default(""),
   updatedAt: z.string().default(""),
 });
@@ -177,6 +178,10 @@ export function validateWorkflowDetails(
   };
   const ids = graph.nodes.map((node) => node.id);
   if (ids.length !== new Set(ids).size) errors.push("Node ids must be unique.");
+  const edgeIds = graph.edges.map((edge) => edge.id);
+  if (edgeIds.length !== new Set(edgeIds).size) errors.push("Edge ids must be unique.");
+  if (graph.nodes.length > 40) errors.push("A run supports at most 40 nodes.");
+  if (graph.edges.length > 80) errors.push("A run supports at most 80 edges.");
   const known = new Set(ids);
 
   const starts = graph.nodes.filter((node) => node.type === "start");
@@ -220,32 +225,27 @@ export function validateWorkflowDetails(
     if (node.type === "end" && branches.length) {
       addNodeError(node.id, `End node “${name}” cannot have outgoing edges.`);
     }
-    if (node.type !== "end" && branches.length === 0) {
-      addNodeError(node.id, `Node “${name}” has no outgoing edge.`);
+    if (node.type !== "end" && node.type !== "decision" && branches.length !== 1) {
+      addNodeError(node.id, `Node “${name}” must have exactly one outgoing edge.`);
     }
     if (node.type === "decision") {
-      if (!branches.length) addNodeError(node.id, `Decision “${name}” needs at least one branch.`);
-      const unlabeled = branches.some((edge) => !(edge.label ?? "").trim());
-      if (unlabeled) {
+      const mode = node.config.mode ?? "always";
+      if (!["always", "contains", "equals"].includes(mode)) {
+        addNodeError(node.id, `Decision “${name}” has an unknown mode.`);
+      }
+      const labels = new Set(branches.map((edge) => (edge.label ?? "").trim().toLowerCase()));
+      if (labels.has("")) {
         addNodeError(node.id, `Every branch out of “${name}” needs a label.`);
-      } else if (branches.length) {
-        // The walker picks a branch by comparing its label to the configured
-        // true/false label; a mismatch would only fail mid-run, so catch it here.
-        const labels = new Set(
-          branches.map((edge) => (edge.label ?? "").trim().toLowerCase()),
-        );
-        const trueLabel = String(node.config.trueLabel ?? "yes").trim().toLowerCase();
-        if (!labels.has(trueLabel)) {
-          addNodeError(node.id, `Decision “${name}” has no “${trueLabel}” branch.`);
-        }
-        if (String(node.config.mode ?? "always") !== "always") {
-          const falseLabel = String(node.config.falseLabel ?? "no")
-            .trim()
-            .toLowerCase();
-          if (!labels.has(falseLabel) && !labels.has("default")) {
-            addNodeError(node.id,
-              `Decision “${name}” has no “${falseLabel}” branch (or a “default”).`,
-            );
+      }
+      if (labels.size !== branches.length) {
+        addNodeError(node.id, `Decision “${name}” has duplicate branch labels.`);
+      }
+      if (!labels.has("default")) {
+        const outcomes = [(node.config.trueLabel ?? "").trim().toLowerCase() || "yes"];
+        if (mode !== "always") outcomes.push((node.config.falseLabel ?? "").trim().toLowerCase() || "no");
+        for (const label of outcomes) {
+          if (!labels.has(label)) {
+            addNodeError(node.id, `Decision “${name}” needs a “${label}” branch or a “default”.`);
           }
         }
       }
