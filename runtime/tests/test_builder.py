@@ -177,6 +177,76 @@ def test_workflow_terminal_write_failure_is_not_a_second_outcome(monkeypatch):
     assert attempted == [("completed", "test")]
 
 
+@pytest.mark.parametrize("kind", ["tool", "agent"])
+def test_workflow_resumes_prepared_tool_without_replay(monkeypatch, kind):
+    pool = _Pool()
+    run_id, workspace_id = f"run_{uuid4().hex}", str(uuid4())
+    _seed_run(pool, run_id, workspace_id)
+    _patch_pool(monkeypatch, pool)
+    spec = builder.AgentSpec(name="Refund agent", system_prompt="Check the order.", tools=["orders.refund", "orders.lookup"])
+    action = (
+        _node("action", "agent", agentId="refund") if kind == "agent" else
+        _node("action", "tool", tool="orders.refund", approval="ask", arguments={"order_id": "4821", "amount": "49.90"})
+    )
+    graph = _graph(
+        [_node("start", "start"), action, _node("choose", "decision", mode="contains", value="success"),
+         _node("yes", "end"), _node("no", "end")],
+        [_edge("start", "action"), _edge("action", "choose"),
+         _edge("choose", "yes", "yes"), _edge("choose", "no", "no")],
+    )
+    calls = [
+        {"id": "refund", "function": {"name": "orders_refund", "arguments": '{"order_id":"4821","amount":"49.90"}'}},
+        {"id": "lookup", "function": {"name": "orders_lookup", "arguments": '{"order_id":"4821"}'}},
+    ]
+    model_calls = []
+    emitted, snapshots, outcomes = [], [], []
+
+    async def model(messages, **kwargs):
+        model_calls.append(len(messages))
+        if len(model_calls) == 1:
+            message = {"role": "assistant", "tool_calls": calls}
+        else:
+            assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == ["refund", "lookup"]
+            assert json.loads(messages[-2]["content"]) == {"success": True}
+            assert json.loads(messages[-1]["content"])["found"]
+            message = {"content": "success"}
+        return {"choices": [{"message": message}], "_trace": {"model": "fixture"},
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2}}
+
+    async def emit(run_id, event, payload):
+        emitted.append((event, payload))
+
+    async def pause(snapshot):
+        snapshots.append(snapshot.model_dump_json())
+
+    async def finish(run_id, outcome, payload):
+        outcomes.append((outcome, payload))
+
+    async def scenario():
+        monkeypatch.setattr(governed_agent, "_request_completion", model)
+        args = (run_id, "original input", graph, {"refund": spec}, emit, _no_op)
+        await builder.execute_workflow(*args, pause=pause, finish=finish)
+        assert not outcomes and len(snapshots) == 1
+        assert not any(event == "tool.completed" for event, _ in emitted)
+        snapshot = builder.WorkflowContinuation.model_validate_json(snapshots[0])
+        assert snapshot.last == "original input" and snapshot.steps == 2
+        assert snapshot.prepared.tool == "orders.refund"
+        if kind == "agent":
+            assert snapshot.agent.next_index == 1 and snapshot.agent.tokens_in == 3
+        await builder.execute_workflow(*args, pause=pause, resume=(snapshot, {"success": True}), finish=finish)
+
+    asyncio.run(scenario())
+    assert len(snapshots) == 1
+    assert [payload["tool"] for event, payload in emitted if event == "tool.requested"] == (
+        ["orders.refund", "orders.lookup"] if kind == "agent" else ["orders.refund"]
+    )
+    assert [payload["node_id"] for event, payload in emitted
+            if event == "workflow.step" and payload["status"] == "entered"] == ["start", "action", "choose", "yes"]
+    assert len(model_calls) == (2 if kind == "agent" else 0)
+    assert len(outcomes) == 1 and outcomes[0][0] == "completed"
+    assert outcomes[0][1]["steps"] == 4 and outcomes[0][1]["tokens_in"] == (6 if kind == "agent" else 0)
+
+
 def test_workflow_fallback_records_serving_model_and_completes(monkeypatch):
     import httpx
     from app import model_requests

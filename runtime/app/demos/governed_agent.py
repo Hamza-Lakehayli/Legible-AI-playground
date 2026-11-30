@@ -10,6 +10,7 @@ import asyncio
 import json
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import uuid4
@@ -22,6 +23,27 @@ from ..db import get_pool
 EventWriter = Callable[[str, str, dict], Awaitable[dict]]
 StatusWriter = Callable[..., Awaitable[None]]
 TerminalWriter = Callable[[str, str, dict], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class ApprovalWrites:
+    create: Callable[[str, str, dict], Awaitable[None]]
+    expire: Callable[[str, str], Awaitable[bool]]
+
+
+class AgentContinuation(BaseModel):
+    messages: list[dict]
+    calls: list[dict]
+    next_index: int = Field(ge=1)
+    call_id: str
+    tokens_in: int
+    tokens_out: int
+    tool_calls: int = Field(ge=1)
+    elapsed: float = Field(ge=0, allow_inf_nan=False)
+
+
+ToolPause = Callable[[dict], Awaitable[None]]
+AgentPause = Callable[[dict, AgentContinuation], Awaitable[None]]
 
 _MAX_TOOL_CALLS = 8
 _MAX_DURATION_SECONDS = 180
@@ -117,6 +139,13 @@ def _tool_id(model_name: str) -> str | None:
     return _TOOL_IDS.get(model_name)
 
 
+def _mock_tool_result(tool: str, arguments: dict) -> dict:
+    try:
+        return _execute_mock_tool(tool, arguments)
+    except (InvalidOperation, ValueError):
+        return {"success": False, "message": "Tool execution failed."}
+
+
 def validate_tool_arguments(tool: str, arguments: dict) -> dict:
     models = {"orders.lookup": OrderLookup, "orders.refund": OrderRefund}
     model = models.get(tool)
@@ -197,6 +226,7 @@ async def _pending_approval(
     set_status: StatusWriter,
     *,
     node: dict | None = None,
+    writes: ApprovalWrites | None = None,
 ) -> tuple[str, dict | None]:
     pool = await get_pool()
     if pool is None:
@@ -204,35 +234,27 @@ async def _pending_approval(
 
     approval_id = f"approval_{uuid4().hex}"
     expires_in = _APPROVAL_TIMEOUT_SECONDS
-    async with pool.acquire() as conn:
-        await conn.execute(
-            """INSERT INTO runtime.approvals
-                   (id, run_id, workspace_id, tool, arguments, risk, status, expires_at)
-               VALUES ($1, $2, $3::uuid, $4, $5::jsonb, 'high', 'pending',
-                       now() + ($6 * interval '1 second'))""",
-            approval_id,
-            run_id,
-            workspace_id,
-            tool,
-            json.dumps(arguments),
-            expires_in,
-        )
-    await set_status(run_id, "waiting")
-    await emit(
-        run_id,
-        "approval.required",
-        _attributed(
-            {
-                "approval_id": approval_id,
-                "tool": tool,
-                "arguments": arguments,
-                "risk": "high",
-                "reason": "Refund actions require a human decision.",
-                "expires_in": expires_in,
-            },
-            node,
-        ),
-    )
+    payload = _attributed({
+        "approval_id": approval_id,
+        "tool": tool,
+        "arguments": arguments,
+        "risk": "high",
+        "reason": "Refund actions require a human decision.",
+        "expires_in": expires_in,
+    }, node)
+    if writes:
+        await writes.create(run_id, workspace_id, payload)
+    else:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO runtime.approvals
+                       (id, run_id, workspace_id, tool, arguments, risk, status, expires_at)
+                   VALUES ($1, $2, $3::uuid, $4, $5::jsonb, 'high', 'pending',
+                            now() + ($6 * interval '1 second'))""",
+                approval_id, run_id, workspace_id, tool, json.dumps(arguments), expires_in,
+            )
+        await set_status(run_id, "waiting")
+        await emit(run_id, "approval.required", payload)
 
     deadline = time.monotonic() + expires_in
     while time.monotonic() < deadline:
@@ -266,14 +288,17 @@ async def _pending_approval(
             return decision, decision_arguments
         await asyncio.sleep(0.5)
 
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            changed = await conn.fetchval(
-                """UPDATE runtime.approvals SET status = 'expired'
-                   WHERE id = $1 AND status = 'pending'
-                   RETURNING id""",
-                approval_id,
-            )
+    if writes:
+        changed = await writes.expire(run_id, approval_id)
+    else:
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                changed = await conn.fetchval(
+                    """UPDATE runtime.approvals SET status = 'expired'
+                       WHERE id = $1 AND status = 'pending'
+                       RETURNING id""",
+                    approval_id,
+                )
     if changed:
         await emit(
             run_id,
@@ -311,6 +336,8 @@ async def _invoke_tool(
     set_status: StatusWriter,
     node: dict | None = None,
     local_approval=None,
+    pause: ToolPause | None = None,
+    approval_writes: ApprovalWrites | None = None,
 ) -> dict:
     """Emit policy events, pause for approval when required, then run the mock."""
     await emit(
@@ -325,6 +352,9 @@ async def _invoke_tool(
     )
 
     if policy == "ask":
+        if pause:
+            await pause(_attributed({"tool": tool, "arguments": arguments, "risk": risk}, node))
+            raise RuntimeError("An approval pause must stop tool execution.")
         approve = local_approval or _pending_approval
         decision, edited = await approve(
             run_id,
@@ -335,6 +365,7 @@ async def _invoke_tool(
             emit,
             set_status,
             node=node,
+            **({"writes": approval_writes} if approval_writes and local_approval is None else {}),
         )
         if decision in {"expired", "rejected"}:
             raise ToolRejected(decision)
@@ -344,10 +375,7 @@ async def _invoke_tool(
             raise ValueError("Unknown approval decision")
         await set_status(run_id, "running")
 
-    try:
-        result = _execute_mock_tool(tool, arguments)
-    except (InvalidOperation, ValueError):
-        result = {"success": False, "message": "Tool execution failed."}
+    result = _mock_tool_result(tool, arguments)
     await emit(
         run_id,
         "tool.completed",
@@ -377,6 +405,9 @@ async def _agent_loop(
     max_duration: int | None = None,
     local_approval=None,
     finish: TerminalWriter | None = None,
+    pause: AgentPause | None = None,
+    resume: tuple[AgentContinuation, dict] | None = None,
+    approval_writes: ApprovalWrites | None = None,
 ) -> dict:
     """The governed tool-calling loop.
 
@@ -394,50 +425,54 @@ async def _agent_loop(
     tokens_out = 0
     tool_calls = 0
     start_time = time.monotonic()
+    if resume:
+        saved, _ = resume
+        messages = saved.messages.copy()
+        tokens_in, tokens_out, tool_calls = saved.tokens_in, saved.tokens_out, saved.tool_calls
+        start_time -= saved.elapsed
 
     while time.monotonic() - start_time < max_duration:
-        if tool_schemas is None and model is None:
-            result = await _request_completion(messages)
+        if resume:
+            saved, tool_result = resume
+            calls, first_index = saved.calls, saved.next_index
+            messages.append({
+                "role": "tool", "tool_call_id": saved.call_id, "content": json.dumps(tool_result),
+            })
+            resume = None
         else:
-            result = await _request_completion(
-                messages,
-                tools=bool(tool_schemas),
-                tool_schemas=tool_schemas or [],
-                model=model,
-            )
-        if result.get("_trace"):
-            await emit(run_id, "model.completed", _attributed(result["_trace"], node))
-        choice = result["choices"][0]
-        message = choice.get("message") or {}
-        usage = result.get("usage") or {}
-        tokens_in += int(usage.get("prompt_tokens", 0))
-        tokens_out += int(usage.get("completion_tokens", 0))
-        calls = message.get("tool_calls") or []
+            if tool_schemas is None and model is None:
+                result = await _request_completion(messages)
+            else:
+                result = await _request_completion(
+                    messages,
+                    tools=bool(tool_schemas),
+                    tool_schemas=tool_schemas or [],
+                    model=model,
+                )
+            if result.get("_trace"):
+                await emit(run_id, "model.completed", _attributed(result["_trace"], node))
+            message = result["choices"][0].get("message") or {}
+            usage = result.get("usage") or {}
+            tokens_in += int(usage.get("prompt_tokens", 0))
+            tokens_out += int(usage.get("completion_tokens", 0))
+            calls = message.get("tool_calls") or []
+            first_index = 0
 
-        if not calls:
-            content = message.get("content")
-            if not isinstance(content, str) or not content.strip():
-                raise RuntimeError("The model returned an empty response")
-            await emit(
-                run_id,
-                "message.delta",
-                _attributed({"text": content}, node),
-            )
-            if not finalize:
-                return {
-                    "text": content,
-                    "tokens_in": tokens_in,
-                    "tokens_out": tokens_out,
-                }
-            await _finish(
-                run_id, "completed",
-                {"tokens_in": tokens_in, "tokens_out": tokens_out},
-                emit, set_status, finish,
-            )
-            return {"text": content, "tokens_in": tokens_in, "tokens_out": tokens_out}
+            if not calls:
+                content = message.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    raise RuntimeError("The model returned an empty response")
+                await emit(run_id, "message.delta", _attributed({"text": content}, node))
+                if finalize:
+                    await _finish(
+                        run_id, "completed", {"tokens_in": tokens_in, "tokens_out": tokens_out},
+                        emit, set_status, finish,
+                    )
+                return {"text": content, "tokens_in": tokens_in, "tokens_out": tokens_out}
+            messages.append(message)
 
-        messages.append(message)
-        for call in calls:
+        for index in range(first_index, len(calls)):
+            call = calls[index]
             tool_calls += 1
             if tool_calls > max_tool_calls:
                 raise RuntimeError("The run reached its tool-call limit")
@@ -486,6 +521,14 @@ async def _agent_loop(
 
             risk = "high" if tool == "orders.refund" else "low"
             policy = policy_for(tool, risk)
+
+            async def pause_agent(prepared: dict) -> None:
+                await pause(prepared, AgentContinuation(
+                    messages=messages, calls=calls, next_index=index + 1, call_id=call["id"],
+                    tokens_in=tokens_in, tokens_out=tokens_out, tool_calls=tool_calls,
+                    elapsed=time.monotonic() - start_time,
+                ))
+
             try:
                 tool_result = await _invoke_tool(
                     run_id,
@@ -499,6 +542,8 @@ async def _agent_loop(
                     set_status=set_status,
                     node=node,
                     **({"local_approval": local_approval} if local_approval else {}),
+                    **({"pause": pause_agent} if pause else {}),
+                    **({"approval_writes": approval_writes} if approval_writes else {}),
                 )
             except ToolRejected as exc:
                 if not finalize:
@@ -552,6 +597,7 @@ async def execute_governed_agent(
     set_status: StatusWriter,
     *,
     finish: TerminalWriter | None = None,
+    approval_writes: ApprovalWrites | None = None,
 ) -> None:
     if len(task_input) > 5000:
         raise ValueError("input exceeds the run limit")
@@ -569,6 +615,7 @@ async def execute_governed_agent(
             emit=emit,
             set_status=set_status,
             finish=finish,
+            approval_writes=approval_writes,
         )
     except TimeLimitExceeded:
         await _finish(

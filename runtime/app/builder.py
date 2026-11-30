@@ -7,6 +7,7 @@ tool validation, and event attribution never diverge between surfaces.
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -21,6 +22,8 @@ from .demos.governed_agent import (
     _load_run_scope,
     _request_completion,
     _tool_id,
+    AgentContinuation,
+    ApprovalWrites,
     TerminalWriter,
     TimeLimitExceeded,
     ToolRejected,
@@ -74,6 +77,33 @@ class WorkflowGraph(BaseModel):
     name: str = Field(default="Untitled workflow", max_length=80)
     nodes: list[GraphNode] = Field(min_length=1, max_length=40)
     edges: list[GraphEdge] = Field(default_factory=list, max_length=80)
+
+
+class PreparedTool(BaseModel):
+    tool: Literal["orders.lookup", "orders.refund"]
+    arguments: dict[str, Any]
+    risk: Literal["low", "high"]
+    node: dict[str, str]
+    execution_key: str
+
+
+class WorkflowContinuation(BaseModel):
+    version: Literal[1] = 1
+    graph: WorkflowGraph
+    agents: dict[str, AgentSpec]
+    input: str
+    last: str
+    node_id: str
+    steps: int = Field(ge=1, le=MAX_STEPS)
+    tokens_in: int
+    tokens_out: int
+    elapsed: float = Field(ge=0, allow_inf_nan=False)
+    prepared: PreparedTool
+    agent: AgentContinuation | None = None
+
+
+class _WorkflowPaused(Exception):
+    """Leave the graph before a prepared tool without finishing the run."""
 
 
 def validate_graph(graph: WorkflowGraph, agents: dict[str, AgentSpec]) -> None:
@@ -173,6 +203,7 @@ async def execute_agent_spec(
     set_status,
     *,
     finish: TerminalWriter | None = None,
+    approval_writes: ApprovalWrites | None = None,
 ) -> None:
     workspace_id, user_id = await _load_run_scope(run_id)
     messages = [
@@ -192,6 +223,7 @@ async def execute_agent_spec(
             policy_for=_spec_policy(spec),
             finalize=True,
             finish=finish,
+            approval_writes=approval_writes,
         )
     except TimeLimitExceeded:
         await _finish(
@@ -234,7 +266,12 @@ async def execute_workflow(
     *,
     local_approval=None,
     finish: TerminalWriter | None = None,
+    pause: Callable[[WorkflowContinuation], Awaitable[None]] | None = None,
+    resume: tuple[WorkflowContinuation, dict] | None = None,
 ) -> None:
+    saved, resumed_result = resume if resume is not None else (None, None)
+    if saved is not None:
+        task_input, graph, agents = saved.input, saved.graph, saved.agents
     validate_graph(graph, agents)
     workspace_id, user_id = (
         await _load_run_scope(run_id) if local_approval is None else ("local", "local")
@@ -243,12 +280,14 @@ async def execute_workflow(
     for edge in graph.edges:
         outgoing[edge.source].append(edge)
 
-    start = next(node for node in graph.nodes if node.type == "start")
-    tokens_in = 0
-    tokens_out = 0
-    steps = 0
+    start = next(
+        node for node in graph.nodes if (node.id == saved.node_id if saved else node.type == "start")
+    )
+    tokens_in = saved.tokens_in if saved else 0
+    tokens_out = saved.tokens_out if saved else 0
+    steps = saved.steps if saved else 0
     current: GraphNode | None = start
-    started = time.monotonic()
+    started = time.monotonic() - (saved.elapsed if saved else 0)
 
     async def step_event(node: GraphNode, status: str, **extra: Any) -> None:
         await emit(
@@ -272,16 +311,28 @@ async def execute_workflow(
 
     def bind_node(node: GraphNode):
         async def run_node(state: State) -> Command:
-            nonlocal current, steps, tokens_in, tokens_out
+            nonlocal current, steps, tokens_in, tokens_out, saved
             current = node
-            if steps >= MAX_STEPS:
-                raise TimeLimitExceeded("The workflow reached its step limit.")
             if time.monotonic() - started > MAX_WORKFLOW_SECONDS:
                 raise TimeLimitExceeded("The workflow exceeded its time limit.")
-            steps += 1
+            continuing, saved = saved, None
+            if continuing is None:
+                if steps >= MAX_STEPS:
+                    raise TimeLimitExceeded("The workflow reached its step limit.")
+                steps += 1
+                await step_event(node, "entered")
             ref = _node_ref(node)
-            await step_event(node, "entered")
             output = ""
+
+            async def save_pause(prepared: dict, agent: AgentContinuation | None = None) -> None:
+                execution_key = f"{steps}:{agent.tool_calls if agent else 0}"
+                await pause(WorkflowContinuation(
+                    graph=graph, agents=agents, input=state["input"], last=state["last"],
+                    node_id=node.id, steps=steps, tokens_in=tokens_in, tokens_out=tokens_out,
+                    elapsed=time.monotonic() - started,
+                    prepared=PreparedTool(**prepared, execution_key=execution_key), agent=agent,
+                ))
+                raise _WorkflowPaused
 
             if node.type == "start":
                 output = state["input"]
@@ -309,6 +360,8 @@ async def execute_workflow(
                     node=ref,
                     finalize=False,
                     local_approval=local_approval,
+                    pause=save_pause if pause else None,
+                    resume=(continuing.agent, resumed_result) if continuing else None,
                 )
                 tokens_in += result["tokens_in"]
                 tokens_out += result["tokens_out"]
@@ -332,24 +385,20 @@ async def execute_workflow(
                 await emit(run_id, "message.delta", {"text": content, "node": ref})
 
             elif node.type == "tool":
-                tool = str(node.config.get("tool") or "")
-                arguments = node.config.get("arguments") or {}
-                if not isinstance(arguments, dict):
-                    raise ValueError("Tool arguments must be a JSON object.")
-                arguments = validate_tool_arguments(tool, arguments)
-                mode = str(node.config.get("approval") or "ask")
-                result = await _invoke_tool_node(
-                    run_id,
-                    workspace_id,
-                    user_id,
-                    tool,
-                    arguments,
-                    mode=mode,
-                    emit=emit,
-                    set_status=set_status,
-                    node=ref,
-                    local_approval=local_approval,
-                )
+                if continuing:
+                    result = resumed_result
+                else:
+                    tool = str(node.config.get("tool") or "")
+                    arguments = node.config.get("arguments") or {}
+                    if not isinstance(arguments, dict):
+                        raise ValueError("Tool arguments must be a JSON object.")
+                    arguments = validate_tool_arguments(tool, arguments)
+                    mode = str(node.config.get("approval") or "ask")
+                    result = await _invoke_tool_node(
+                        run_id, workspace_id, user_id, tool, arguments,
+                        mode=mode, emit=emit, set_status=set_status, node=ref,
+                        local_approval=local_approval, pause=save_pause if pause else None,
+                    )
                 output = json.dumps(result)
 
             elif node.type == "decision":
@@ -405,9 +454,11 @@ async def execute_workflow(
             workflow.add_node(node_names[node.id], bind_node(node))
         workflow.add_edge(START, node_names[start.id])
         state = await workflow.compile().ainvoke(
-            {"input": task_input, "last": ""},
+            {"input": task_input, "last": saved.last if saved else ""},
             {"recursion_limit": MAX_STEPS + 2},
         )
+    except _WorkflowPaused:
+        return
     except ToolRejected as exc:
         final_status = "failed" if exc.decision == "rejected" else "expired"
         await _finish(
@@ -461,6 +512,7 @@ async def _invoke_tool_node(
     set_status,
     node: dict,
     local_approval=None,
+    pause=None,
 ) -> dict:
     risk = "high" if tool == "orders.refund" else "low"
     policy = "ask" if mode == "ask" else "allow"
@@ -476,4 +528,5 @@ async def _invoke_tool_node(
         set_status=set_status,
         node=node,
         local_approval=local_approval,
+        pause=pause,
     )
