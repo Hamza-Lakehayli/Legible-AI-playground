@@ -29,7 +29,7 @@ def test_run_admission_transactions(monkeypatch, case):
         limit = 2 if case == "quota" else 60
         dispatched = []
 
-        async def worker(run_id, task_input):
+        async def worker(run_id, task_input, *, owner):
             dispatched.append(run_id)
 
         def claims(request, expected_demo=None):

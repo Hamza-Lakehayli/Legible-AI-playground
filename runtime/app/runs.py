@@ -5,8 +5,9 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator
+from functools import partial
 from typing import Any, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from asyncpg import Pool
 from fastapi import APIRouter, HTTPException, Request, status
@@ -29,6 +30,7 @@ router = APIRouter()
 _tasks: set[asyncio.Task[None]] = set()
 _TERMINAL = {"completed", "failed", "expired", "cancelled"}
 _ADMISSION_LOCK = 0x4C454749424C4501
+_LEASE_EXPIRY_SQL = "clock_timestamp() + interval '45 seconds'"
 logger = logging.getLogger(__name__)
 
 
@@ -120,10 +122,27 @@ async def _insert_event(conn: Any, run_id: str, event_type: str, payload: dict) 
     }
 
 
-async def _emit(run_id: str, event_type: str, payload: dict) -> dict:
+class WorkerLeaseLost(Exception):
+    """This worker no longer owns writes for the run."""
+
+
+async def _lock_owned_run(conn: Any, run_id: str, owner: UUID) -> None:
+    await conn.fetchval("SELECT id FROM runtime.runs WHERE id = $1 FOR UPDATE", run_id)
+    if not await conn.fetchval(
+        """SELECT worker_id = $2 AND lease_until > clock_timestamp()
+                  AND status IN ('queued', 'running', 'waiting')
+           FROM runtime.runs WHERE id = $1""",
+        run_id, owner,
+    ):
+        raise WorkerLeaseLost(run_id)
+
+
+async def _emit(run_id: str, event_type: str, payload: dict, *, owner: UUID | None = None) -> dict:
     pool = await _require_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
+            if owner is not None:
+                await _lock_owned_run(conn, run_id, owner)
             return await _insert_event(conn, run_id, event_type, payload)
 
 
@@ -159,17 +178,12 @@ async def _reserve_admission(conn: Any, workspace_id: str, limit: int, capacity:
         )
 
 
-async def _set_status(run_id: str, run_status: str, *, finished: bool = False) -> None:
+async def _set_status(run_id: str, run_status: str, *, owner: UUID) -> None:
     pool = await _require_pool()
     async with pool.acquire() as conn:
-        await conn.execute(
-            """UPDATE runtime.runs SET status = $2,
-                   ended_at = CASE WHEN $3 THEN now() ELSE ended_at END
-               WHERE id = $1""",
-            run_id,
-            run_status,
-            finished,
-        )
+        async with conn.transaction():
+            await _lock_owned_run(conn, run_id, owner)
+            await conn.execute("UPDATE runtime.runs SET status = $2 WHERE id = $1", run_id, run_status)
 
 
 async def _finish_locked(conn: Any, run_id: str, outcome: str, payload: dict) -> None:
@@ -177,13 +191,14 @@ async def _finish_locked(conn: Any, run_id: str, outcome: str, payload: dict) ->
     await conn.execute(
         """UPDATE runtime.runs SET status = $2, ended_at = now(),
                   tokens_in = coalesce($3::integer, tokens_in),
-                  tokens_out = coalesce($4::integer, tokens_out)
+                  tokens_out = coalesce($4::integer, tokens_out),
+                  worker_id = NULL, lease_until = NULL
            WHERE id = $1""",
         run_id, outcome, payload.get("tokens_in"), payload.get("tokens_out"),
     )
 
 
-async def finish_run(run_id: str, outcome: str, payload: dict) -> None:
+async def finish_run(run_id: str, outcome: str, payload: dict, *, owner: UUID | None = None) -> None:
     try:
         pool = await _require_pool()
         async with pool.acquire() as conn:
@@ -193,7 +208,11 @@ async def finish_run(run_id: str, outcome: str, payload: dict) -> None:
                 )
                 if current is None or current in _TERMINAL:
                     return
+                if owner is not None:
+                    await _lock_owned_run(conn, run_id, owner)
                 await _finish_locked(conn, run_id, outcome, payload)
+    except WorkerLeaseLost:
+        raise
     except Exception as exc:
         raise TerminalWriteError(f"Could not record terminal outcome for {run_id}") from exc
 
@@ -207,6 +226,7 @@ async def recover_interrupted_runs() -> None:
         async with conn.transaction():
             run_ids = await conn.fetch(
                 """SELECT id FROM runtime.runs WHERE status IN ('queued', 'running', 'waiting')
+                   AND (worker_id IS NULL OR lease_until IS NULL OR lease_until <= clock_timestamp())
                    ORDER BY id FOR UPDATE"""
             )
             if run_ids:
@@ -235,50 +255,90 @@ def _failure_payload(exc: Exception) -> dict:
     return {"code": "runtime_error", "message": "The run could not be completed."}
 
 
-async def _run_worker(run_id: str, task_input: str) -> None:
+async def _renew_lease(run_id: str, owner: UUID) -> None:
+    pool = await _require_pool()
+    while True:
+        await asyncio.sleep(10)
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                try:
+                    await _lock_owned_run(conn, run_id, owner)
+                except WorkerLeaseLost:
+                    return
+                await conn.execute(
+                    f"UPDATE runtime.runs SET lease_until = {_LEASE_EXPIRY_SQL} WHERE id = $1", run_id,
+                )
+
+
+async def _with_lease(worker, run_id: str, body, owner: UUID) -> None:
+    heartbeat = asyncio.create_task(_renew_lease(run_id, owner))
     try:
-        await _set_status(run_id, "running")
-        await execute_governed_agent(run_id, task_input, _emit, _set_status, finish=finish_run)
+        await worker(run_id, body, owner=owner)
+    finally:
+        heartbeat.cancel()
+        result, = await asyncio.gather(heartbeat, return_exceptions=True)
+        if isinstance(result, Exception):
+            logger.error("Lease renewal stopped for run: %s", run_id, exc_info=result)
+
+
+def _worker_callbacks(owner: UUID):
+    return partial(_emit, owner=owner), partial(_set_status, owner=owner), partial(finish_run, owner=owner)
+
+
+async def _run_worker(run_id: str, task_input: str, *, owner: UUID) -> None:
+    emit, set_status, finish = _worker_callbacks(owner)
+    try:
+        await set_status(run_id, "running")
+        await execute_governed_agent(run_id, task_input, emit, set_status, finish=finish)
     except asyncio.CancelledError:
         raise
+    except WorkerLeaseLost:
+        return
     except TerminalWriteError:
         logger.exception("Could not persist outcome for run: %s", run_id)
     except Exception as exc:
         logger.exception("Governed-agent run failed: %s", run_id)
         try:
-            await finish_run(run_id, "failed", _failure_payload(exc))
+            await finish(run_id, "failed", _failure_payload(exc))
+        except WorkerLeaseLost:
+            return
         except Exception:
             logger.exception("Could not persist failure for run: %s", run_id)
 
 
-async def _run_builder_worker(run_id: str, body: StartRunBody) -> None:
+async def _run_builder_worker(run_id: str, body: StartRunBody, *, owner: UUID) -> None:
+    emit, set_status, finish = _worker_callbacks(owner)
     try:
-        await _set_status(run_id, "running")
+        await set_status(run_id, "running")
         if body.kind == "workflow":
             from .workflow_source import workflow_source
 
             assert body.graph is not None
-            await _emit(run_id, "workflow.source", {"python": workflow_source(body.graph, body.agents)})
+            await emit(run_id, "workflow.source", {"python": workflow_source(body.graph, body.agents)})
             await execute_workflow(
                 run_id,
                 body.input,
                 body.graph,
                 body.agents,
-                _emit,
-                _set_status,
-                finish=finish_run,
+                emit,
+                set_status,
+                finish=finish,
             )
         else:
             assert body.spec is not None
-            await execute_agent_spec(run_id, body.input, body.spec, _emit, _set_status, finish=finish_run)
+            await execute_agent_spec(run_id, body.input, body.spec, emit, set_status, finish=finish)
     except asyncio.CancelledError:
         raise
+    except WorkerLeaseLost:
+        return
     except TerminalWriteError:
         logger.exception("Could not persist outcome for run: %s", run_id)
     except Exception as exc:
         logger.exception("Builder run failed: %s", run_id)
         try:
-            await finish_run(run_id, "failed", _failure_payload(exc))
+            await finish(run_id, "failed", _failure_payload(exc))
+        except WorkerLeaseLost:
+            return
         except Exception:
             logger.exception("Could not persist failure for run: %s", run_id)
 
@@ -311,16 +371,17 @@ async def start_run(request: Request) -> dict:
 
     pool = await _require_pool()
     run_id = f"run_{uuid4().hex}"
+    owner = uuid4()
     settings = get_settings()
 
     async with pool.acquire() as conn:
         async with conn.transaction():
             await _reserve_admission(conn, claims["ws"], daily_limit, settings.max_active_runs)
             await conn.execute(
-                """INSERT INTO runtime.runs
-                       (id, workspace_id, user_id, demo, status, model)
-                   VALUES ($1, $2::uuid, $3::uuid, $4, 'queued', $5)""",
-                run_id, claims["ws"], claims["sub"], claims["demo"], settings.nvidia_model,
+                f"""INSERT INTO runtime.runs
+                       (id, workspace_id, user_id, demo, status, model, worker_id, lease_until)
+                   VALUES ($1, $2::uuid, $3::uuid, $4, 'queued', $5, $6, {_LEASE_EXPIRY_SQL})""",
+                run_id, claims["ws"], claims["sub"], claims["demo"], settings.nvidia_model, owner,
             )
             await _insert_event(conn, run_id, "run.started", {
                 "demo": claims["demo"],
@@ -329,9 +390,9 @@ async def start_run(request: Request) -> dict:
             })
 
     if body.kind == "workflow" or body.spec is not None:
-        task = asyncio.create_task(_run_builder_worker(run_id, body))
+        task = asyncio.create_task(_with_lease(_run_builder_worker, run_id, body, owner))
     else:
-        task = asyncio.create_task(_run_worker(run_id, body.input))
+        task = asyncio.create_task(_with_lease(_run_worker, run_id, body.input, owner))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
     return {"run_id": run_id, "status": "queued"}

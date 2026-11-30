@@ -73,13 +73,14 @@ class _Connection:
         if sql.startswith("SELECT pg_advisory_xact_lock"):
             return
         if sql.startswith("INSERT INTO runtime.runs"):
-            run_id, workspace_id, user_id, demo, model = args
+            run_id, workspace_id, user_id, demo, model, owner = args
             self.runs[run_id] = {
                 "workspace_id": workspace_id,
                 "user_id": user_id,
                 "demo": demo,
                 "status": "queued",
                 "model": model,
+                "worker_id": owner,
             }
         elif sql.startswith("INSERT INTO runtime.approvals"):
             approval_id, run_id, workspace_id, tool, arguments, expires_in = args
@@ -110,7 +111,7 @@ class _Connection:
                 if value is not None:
                     self.runs[run_id][key] = value
         elif sql.startswith("UPDATE runtime.runs SET status = $2"):
-            run_id, run_status, _finished = args
+            run_id, run_status = args
             self.runs[run_id]["status"] = run_status
         elif sql.startswith("UPDATE runtime.runs SET status = 'completed'"):
             run_id, tokens_in, tokens_out = args
@@ -147,6 +148,9 @@ class _Connection:
                 self.usage[(workspace, day)] = count + 1
                 return count + 1
             return None
+        if sql.startswith("SELECT worker_id ="):
+            run_id, owner = args
+            return self.runs[run_id].get("worker_id") == owner
         if sql.startswith("SELECT count(*) FROM runtime.runs"):
             return sum(run["status"] in {"queued", "running", "waiting"} for run in self.runs.values())
         if "SELECT events.payload ->> 'python'" in sql:
