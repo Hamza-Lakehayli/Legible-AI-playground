@@ -1,14 +1,14 @@
 # Web — Next.js control plane
 
-The web app: marketing pages (SSG + partial prerender), auth (M2), the
-governed-agent playground control plane (M3), dashboard (M4), and billing via
-Polar sandbox (M6). Server Components by default; data flows through
-server-only modules in `lib/data`.
+The web app renders marketing pages, signs users in, and issues live Playground
+run tokens. Dashboard → Runs reads recorded workspace runs. The dashboard's
+Approvals and Billing pages are roadmap surfaces; approve live actions in the
+Playground. Server Components read data through server-only modules in `lib/data`.
 
 ## Commands
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 pnpm dev            # http://localhost:3000
 pnpm build          # production build (Cache Components enabled)
 pnpm lint
@@ -55,18 +55,33 @@ drizzle/             generated migrations
   renders before Postgres exists. Set the URL, then run migrate + seed.
 - Design tokens live in `app/globals.css` and mirror
   `docs/ai-showcase-design-brief-v2.md`.
-- M3 live runs require `NEXT_PUBLIC_RUNTIME_URL` and
-  `RUNTIME_TOKEN_PRIVATE_KEY` in `.env.local`; the runtime needs the matching
-  public key and NVIDIA API key in `runtime/.env`. Keep the private key out of
-  the runtime and browser bundles. The token route signs five-minute,
-  workspace-scoped tokens; the browser sends them directly to FastAPI for
-  start, SSE, and approval requests.
-- Generate a paired Ed25519 key with the installed runtime dependencies:
+## Live Playground setup
 
+1. Copy `.env.example` to `.env.local`. Generate a unique `AUTH_SECRET` for this
+   web deployment, set `DATABASE_URL`, and apply both sets of migrations.
+2. Set `NEXT_PUBLIC_RUNTIME_URL` to the browser-reachable FastAPI origin
+   (for example `http://localhost:8000`). Set the runtime's `ALLOWED_ORIGIN` to
+   the exact origin of **this web app** (for example `http://localhost:3000`).
+   Match scheme, host and port; rebuild the web app after changing the public URL.
+3. Set `RUNTIME_TOKEN_PRIVATE_KEY` to the Ed25519 PKCS#8 PEM. Keep it only on the
+   web server. The runtime needs the matching raw `RUNTIME_TOKEN_PUBLIC_KEY`,
+   its database URL, and its own `NVIDIA_API_KEY`.
+4. Set `PLAYGROUND_LIVE_RUNS_ENABLED=true` and sign in. The token route issues
+   five-minute workspace-scoped tokens for starts, streams and approvals.
+   The Code tab restores source with an author-only `GET /runs/{id}/source`.
+
+Generate a paired Ed25519 key with the installed runtime dependencies and copy
+the values directly into the corresponding local environment files:
   ```powershell
   Set-Location runtime
   python -c "import base64; from cryptography.hazmat.primitives import serialization; from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey; k=Ed25519PrivateKey.generate(); p=k.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode().replace('\n','\\n'); q=base64.urlsafe_b64encode(k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)).decode().rstrip('='); print('RUNTIME_TOKEN_PRIVATE_KEY='+p); print('RUNTIME_TOKEN_PUBLIC_KEY='+q)"
   ```
 
-  Put the private key only in `web/.env.local`, the public key in
-  `runtime/.env`, and set `NVIDIA_API_KEY` and `NEXT_PUBLIC_RUNTIME_URL`.
+## Database integration checks
+
+Use a disposable PostgreSQL 16 database named `legible_test`. In both services
+set `DATABASE_URL` to that database, never to staging or production. Run
+`python migrate.py` from `runtime/`, then `pnpm db:migrate` from `web/`.
+From `web/`, set `REQUIRE_TEST_DATABASE=1` and run `pnpm test`. From `runtime/`,
+set `LEGIBLE_TEST_DATABASE_URL` to the same disposable URL and run
+`python -m pytest tests -q`. CI runs both suites without database skips.

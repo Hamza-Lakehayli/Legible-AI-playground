@@ -14,41 +14,71 @@ python -m venv .venv
 
 Health: `GET /healthz`
 
-## Endpoints (M3 governed-agent slice)
+## Endpoints
 
-- `POST /runs` — starts a governed-agent run; requires a signed Ed25519 bearer token and JSON `{ "input": "..." }`
+- `POST /runs` — starts a governed-agent or builder workflow run with a signed Ed25519 bearer token and JSON input
 - `GET /runs/{id}/events` — persisted SSE stream, resumable with `Last-Event-ID`
+- `GET /runs/{id}/source` — immutable Python and workflow configuration when available; author-only, read-only, `no-store`
 - `POST /approvals/{id}` — resolve a workspace-scoped approval (`approved`, `edited` with validated arguments, or `rejected`)
 
 The runtime persists runs, ordered events, and approval state in the `runtime`
 schema. The governed agent calls the configured NVIDIA-compatible chat
 completion endpoint and can invoke only the seeded `orders.lookup` and
-`orders.refund` mock tools. Refunds always pause for a human decision; tools
-never access external systems.
+`orders.refund` mock tools. The standalone demo asks before a refund; builder
+runs apply the configured mock-tool approval policy. Tools never access external systems.
 The seeded order's note contains a prompt-injection attempt; tool output is
 treated as untrusted, and the refund policy still requires human approval.
-If the runtime process restarts while a run is queued, running, or waiting
-for approval, startup marks it failed and expires its pending approvals
-rather than risk repeating a tool action without the original model context.
+## Admission and restart behavior
 
-## M3 configuration
+- An admitted run uses one workspace slot for the current UTC day (Free 15,
+  Pro 60), even if the run later fails. Quota returns `429` with the seconds to
+  the next UTC day in `Retry-After`.
+- `MAX_ACTIVE_RUNS` defaults to `8` (allowed range `1–100`) across the runtime
+  database. Queued, running and waiting runs count until terminal. Capacity
+  returns `503`, `detail.code: "run_capacity"`, and a short `Retry-After`.
+  Rejected starts use neither quota nor a run row.
+- Hosted workflow approvals persist their permission request and continuation
+  together. Restart preserves the same pending approval. Startup and a periodic
+  scan handle recorded decisions and overdue waits. A conditional claim prevents
+  two workers from recording or applying the same tool result.
+- Standalone agent approvals and legacy waits without checkpoints cannot be
+  resumed after their worker is gone. An expired worker lease causes interrupted
+  work to fail closed; a different process's startup leaves live leases alone.
+  If a worker is lost after committing a tool result, later uncheckpointed steps
+  may fail without replaying that result or those steps.
+
+During a rollout from a runtime without durable waits, drain and stop the old
+workers before starting the new runtime against the same database. Old workers
+can fail durable waits on startup. Apply the additive migrations first and
+coordinate the matching web release. Before rolling back to an old runtime,
+drain all live work, including durable approval waits.
+
+## Configuration
 
 - `DATABASE_URL` — runtime-role Postgres connection string; apply migrations with `python migrate.py`.
 - `RUNTIME_TOKEN_PUBLIC_KEY` — base64url-encoded raw Ed25519 public key. The private key belongs only in the web app.
 - `NVIDIA_API_KEY` — model credential, held only by this service.
 - `NVIDIA_BASE_URL` / `NVIDIA_MODEL` — optional endpoint and model overrides.
-- `ALLOWED_ORIGIN` — exact browser origin allowed by CORS.
+- `ALLOWED_ORIGIN` — exact web origin allowed by CORS (default `http://localhost:3000`).
+- `MAX_ACTIVE_RUNS` — shared capacity (default 8).
 
-The web app needs the corresponding `RUNTIME_TOKEN_PRIVATE_KEY` PEM and
-`NEXT_PUBLIC_RUNTIME_URL`; see `web/README.md`. Runs require all runtime
-dependencies and credentials above. Missing database/model configuration
-produces explicit errors rather than a simulated live response.
+The web app needs a generated `AUTH_SECRET`, the corresponding
+`RUNTIME_TOKEN_PRIVATE_KEY` PEM, a browser-reachable `NEXT_PUBLIC_RUNTIME_URL`,
+and `PLAYGROUND_LIVE_RUNS_ENABLED=true`. See [web setup](../web/README.md).
+Missing database or model configuration produces an explicit error.
 
 ## Tests
 
 ```bash
 .venv\Scripts\python -m pytest tests -q
 ```
+
+For database integration, use a disposable PostgreSQL 16 database named
+`legible_test`. Point `DATABASE_URL` and `LEGIBLE_TEST_DATABASE_URL` at that
+database, run `python migrate.py` from `runtime/`, then `pnpm db:migrate` from
+`web/` using the same `DATABASE_URL`. Run the runtime test command above and
+`pnpm test` from `web/` with `REQUIRE_TEST_DATABASE=1`. A regular run without
+these variables skips database integration cases; CI requires them.
 
 ## Migrations
 
