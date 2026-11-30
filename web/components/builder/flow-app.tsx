@@ -31,7 +31,7 @@ import "@xyflow/react/dist/style.css";
 import Link from "next/link";
 import { ArrowLeft, Download, ListTree, Plus, Save, Upload, Undo2, Redo2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { useRunSession } from "@/components/console/use-run-session";
 import {
   NODE_LABELS,
@@ -76,7 +76,7 @@ import { usePlaygroundEntry } from "@/components/transitions/playground-entry-pr
 type FlowNode = Node<BuilderNodeData>;
 type FlowEdge = Edge<BuilderEdgeData>;
 type Selection = { kind: "node" | "edge"; id: string } | null;
-type Picker = { x: number; y: number; edgeId?: string } | null;
+type Picker = { x: number; y: number; opener: HTMLButtonElement; edgeId?: string } | null;
 type AddNodeOptions = {
   edgeId?: string;
   shift?: { ids: Set<string>; dy: number };
@@ -154,6 +154,7 @@ function FlowAppInner() {
   const [selection, setSelection] = useState<Selection>(null);
   const [runFocusNodeId, setRunFocusNodeId] = useState<string | null>(null);
   const [picker, setPicker] = useState<Picker>(null);
+  const addNodeButton = useRef<HTMLButtonElement>(null);
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [editorTab, setEditorTab] = useState<"canvas" | "code">("canvas");
   const [runInput, setRunInput] = useState(DEFAULT_WORKFLOW_INPUT);
@@ -260,8 +261,9 @@ function FlowAppInner() {
   }, [graph.nodes, dragPositions, invalidIds, selection, runFocusNodeId]);
 
   const openPickerForEdge = useCallback(
-    (edgeId: string, clientX: number, clientY: number) => {
-      setPicker({ x: clientX, y: clientY, edgeId });
+    (edgeId: string, opener: HTMLButtonElement) => {
+      const rect = opener.getBoundingClientRect();
+      setPicker({ x: rect.left, y: rect.bottom + 6, opener, edgeId });
     },
     [setPicker],
   );
@@ -728,8 +730,13 @@ function FlowAppInner() {
   }
 
   function openPalette(event: ReactMouseEvent<HTMLButtonElement>) {
-    const rect = event.currentTarget.getBoundingClientRect();
-    setPicker({ x: rect.left, y: rect.bottom + 6 });
+    const opener = event.currentTarget;
+    const rect = opener.getBoundingClientRect();
+    setPicker({ x: rect.left, y: rect.bottom + 6, opener });
+  }
+
+  function restorePickerFocus(opener: HTMLButtonElement) {
+    (opener.isConnected ? opener : addNodeButton.current)?.focus({ preventScroll: true });
   }
 
   // Escape closes the floating inspector card (the picker has its own).
@@ -938,10 +945,17 @@ function FlowAppInner() {
         </div>
 
         <div className="absolute top-3 left-3 z-20 flex items-center gap-1.5">
-          <Button size="sm" onClick={openPalette}>
+          <button
+            type="button"
+            ref={addNodeButton}
+            className={buttonVariants({ size: "sm" })}
+            onClick={openPalette}
+            aria-haspopup="menu"
+            aria-expanded={picker !== null && !picker.edgeId}
+          >
             <Plus className="size-3.5" aria-hidden />
             Add node
-          </Button>
+          </button>
           <Button
             variant="secondary"
             size="sm"
@@ -1052,7 +1066,10 @@ function FlowAppInner() {
           <NodePicker
             x={picker.x}
             y={picker.y}
-            onClose={() => setPicker(null)}
+            onClose={(restoreFocus) => {
+              setPicker(null);
+              if (restoreFocus) restorePickerFocus(picker.opener);
+            }}
             onPick={(kind) => {
               if (picker.edgeId) {
                 insertOnEdge(kind, picker.edgeId);
@@ -1064,6 +1081,7 @@ function FlowAppInner() {
                   screenToFlowPosition({ x: picker.x + 48, y: picker.y + 56 }),
                 );
               }
+              window.requestAnimationFrame(() => restorePickerFocus(picker.opener));
             }}
           />
         ) : null}
