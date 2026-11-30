@@ -18,6 +18,7 @@ export type BuilderNodeData = {
   label: string;
   summary: string;
   invalid: boolean;
+  runHighlighted: boolean;
 };
 
 export const KIND_META: Record<
@@ -42,7 +43,7 @@ export function BuilderNodeCard({ data, selected }: NodeProps) {
     <div
       className={cn(
         "w-[230px] rounded-panel border bg-surface px-3 py-2.5 text-left shadow-none transition-colors",
-        selected ? "border-accent ring-2 ring-accent/15" : "border-line",
+        selected || node.runHighlighted ? "border-accent ring-2 ring-accent/15" : "border-line",
         node.invalid && "border-danger",
         node.kind === "start" && "border-accent/50",
         node.kind === "end" && "bg-surface-muted",

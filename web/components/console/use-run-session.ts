@@ -54,12 +54,10 @@ export function useRunSession(
     runState === "queued" || runState === "running" || runState === "waiting";
 
   const applyEvent = useCallback((event: RunEvent) => {
+    // Replayed events must not reinstate an approval or rewind the cursor.
+    if (event.seq <= lastEventId.current) return;
     lastEventId.current = event.seq;
-    setEvents((current) =>
-      current.some((item) => item.seq === event.seq)
-        ? current
-        : [...current, event],
-    );
+    setEvents((current) => [...current, event]);
     if (event.type === "approval.required") {
       const payload = event.payload;
       const nextApproval = {
@@ -74,14 +72,14 @@ export function useRunSession(
       setRunState("waiting");
     } else if (event.type === "run.started") {
       setRunState("running");
-    } else if (event.type === "run.completed") {
-      setRunState("completed");
-      sessionStorage.removeItem("legible.activeRun");
-    } else if (event.type === "run.failed") {
-      setRunState("failed");
-      sessionStorage.removeItem("legible.activeRun");
-    } else if (event.type === "run.expired") {
-      setRunState("expired");
+    } else if (
+      event.type === "run.completed" ||
+      event.type === "run.failed" ||
+      event.type === "run.expired"
+    ) {
+      setApproval(null);
+      setEditedArguments("");
+      setRunState(event.type === "run.completed" ? "completed" : event.type === "run.failed" ? "failed" : "expired");
       sessionStorage.removeItem("legible.activeRun");
     } else if (event.type === "approval.resolved") {
       setApproval(null);

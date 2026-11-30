@@ -152,6 +152,7 @@ function FlowAppInner() {
   const measuredNodeIds = useRef(new Set<string>());
   const [measurementVersion, setMeasurementVersion] = useState(0);
   const [selection, setSelection] = useState<Selection>(null);
+  const [runFocusNodeId, setRunFocusNodeId] = useState<string | null>(null);
   const [picker, setPicker] = useState<Picker>(null);
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [runInput, setRunInput] = useState(DEFAULT_WORKFLOW_INPUT);
@@ -243,10 +244,11 @@ function FlowAppInner() {
     for (const node of graph.nodes) {
       const position = dragPositions.get(node.id) ?? node.position;
       const selected = selection?.kind === "node" && selection.id === node.id;
+      const runHighlighted = runFocusNodeId === node.id;
       const invalid = invalidIds.has(node.id);
       const label = node.label || NODE_LABELS[node.type];
       const summary = summarize(node);
-      const sig = `${node.type}|${position.x}|${position.y}|${selected ? 1 : 0}|${invalid ? 1 : 0}|${label}|${summary}`;
+      const sig = `${node.type}|${position.x}|${position.y}|${selected ? 1 : 0}|${runHighlighted ? 1 : 0}|${invalid ? 1 : 0}|${label}|${summary}`;
       const cached = flowNodeCache.get(node.id);
       if (cached && cached.sig === sig) {
         out.push(cached.obj);
@@ -261,13 +263,13 @@ function FlowAppInner() {
         type: "builder",
         position,
         selected,
-        data: { kind: node.type, label, summary, invalid },
+        data: { kind: node.type, label, summary, invalid, runHighlighted },
       } as FlowNode;
       flowNodeCache.set(node.id, { obj, sig });
       out.push(obj);
     }
     return out;
-  }, [graph.nodes, dragPositions, invalidIds, selection]);
+  }, [graph.nodes, dragPositions, invalidIds, selection, runFocusNodeId]);
 
   const openPickerForEdge = useCallback(
     (edgeId: string, clientX: number, clientY: number) => {
@@ -480,11 +482,12 @@ function FlowAppInner() {
         }
         return { ...current, nodes: [...nodes, node], edges };
       });
+      setRunFocusNodeId(null);
       setSelection({ kind: "node", id: node.id });
       setPicker(null);
       setSaved(false);
     },
-    [setGraph, setSaved, setSelection, setPicker],
+    [setGraph, setSaved, setSelection, setPicker, setRunFocusNodeId],
   );
 
   const insertOnEdge = useCallback(
@@ -606,8 +609,9 @@ function FlowAppInner() {
             edges: current.edges.filter((edge) => edge.id !== target.id),
           },
     );
+    setRunFocusNodeId(null);
     setSelection(null);
-  }, [selection, setGraph, setSelection]);
+  }, [selection, setGraph, setSelection, setRunFocusNodeId]);
 
   const session = useRunSession((input) => ({
     kind: "workflow",
@@ -618,6 +622,7 @@ function FlowAppInner() {
 
   function resetCanvasForWorkflow(next: WorkflowSpec) {
     resetGraph(next);
+    setRunFocusNodeId(null);
     setSelection(null);
     setPicker(null);
     setDragPositions(new Map());
@@ -680,6 +685,21 @@ function FlowAppInner() {
     setDraftStorageError(null);
     setNotice("Workflow name updated.");
     return true;
+  }
+
+  function showRunStepOnCanvas(nodeId: string) {
+    if (!graph.nodes.some((node) => node.id === nodeId)) return;
+    setSelection(null);
+    setRunFocusNodeId(nodeId);
+    const duration = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ? 0
+      : 220;
+    void fitView({
+      nodes: [{ id: nodeId }],
+      padding: { top: "8%", bottom: "48%", left: "12%", right: "12%" },
+      maxZoom: 0.9,
+      duration,
+    });
   }
 
   function save() {
@@ -761,13 +781,16 @@ function FlowAppInner() {
 
   // Escape closes the floating inspector card (the picker has its own).
   useEffect(() => {
-    if (!selection || picker) return;
+    if ((!selection && !runFocusNodeId) || picker) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setSelection(null);
+      if (event.key === "Escape") {
+        setSelection(null);
+        setRunFocusNodeId(null);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selection, picker]);
+  }, [selection, picker, runFocusNodeId]);
 
   const outline = useMemo(() => {
     const byId = new Map(graph.nodes.map((node) => [node.id, node]));
@@ -888,9 +911,18 @@ function FlowAppInner() {
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
-            onNodeClick={(_, node) => setSelection({ kind: "node", id: node.id })}
-            onEdgeClick={(_, edge) => setSelection({ kind: "edge", id: edge.id })}
-            onPaneClick={() => setSelection(null)}
+            onNodeClick={(_, node) => {
+              setRunFocusNodeId(null);
+              setSelection({ kind: "node", id: node.id });
+            }}
+            onEdgeClick={(_, edge) => {
+              setRunFocusNodeId(null);
+              setSelection({ kind: "edge", id: edge.id });
+            }}
+            onPaneClick={() => {
+              setRunFocusNodeId(null);
+              setSelection(null);
+            }}
             fitView
             fitViewOptions={{ padding: 0.28 }}
             minZoom={0.35}
@@ -945,7 +977,10 @@ function FlowAppInner() {
                   <li key={id} className="border-b border-line py-2 last:border-0">
                     <button
                       type="button"
-                      onClick={() => setSelection({ kind: "node", id })}
+                      onClick={() => {
+                        setRunFocusNodeId(null);
+                        setSelection({ kind: "node", id });
+                      }}
                       className="flex w-full items-baseline justify-between gap-3 text-left"
                     >
                       <span className="min-w-0 text-sm text-ink">
@@ -987,7 +1022,10 @@ function FlowAppInner() {
           key={selectedNode?.id ?? selectedEdge?.id ?? "none"}
           node={selectedNode}
           edge={selectedEdge}
-          onClose={() => setSelection(null)}
+          onClose={() => {
+            setRunFocusNodeId(null);
+            setSelection(null);
+          }}
           onNodeLabel={(label) => selectedNode && updateNodeLabel(selectedNode.id, label)}
           onNodeConfig={(patch) => selectedNode && updateNodeConfig(selectedNode.id, patch)}
           onNodeAgent={(patch) => selectedNode && updateNodeAgent(selectedNode.id, patch)}
@@ -999,6 +1037,7 @@ function FlowAppInner() {
             const copy = duplicateNode(selectedNode);
             if (!copy) return;
             setGraph((current) => ({ ...current, nodes: [...current.nodes, copy] }));
+            setRunFocusNodeId(null);
             setSelection({ kind: "node", id: copy.id });
             setSaved(false);
           }}
@@ -1010,6 +1049,7 @@ function FlowAppInner() {
           onRunInput={setRunInput}
           issues={issues}
           graph={graph}
+          onShowNode={showRunStepOnCanvas}
         />
 
         {picker ? (

@@ -6,37 +6,43 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ApprovalCard } from "@/components/console/approval-card";
 import { RunState } from "@/components/console/run-state";
-import { RunTrace } from "@/components/console/run-trace";
 import type { useRunSession } from "@/components/console/use-run-session";
 import type { WorkflowSpec } from "@/lib/builder/schema";
+import { RunDetailsPanel } from "./run-details-panel";
 
 type Session = ReturnType<typeof useRunSession>;
 
-/**
- * The run deck, docked along the bottom of the canvas: input on one row,
- * then the live trace — node attribution, errors, and the human gate —
- * underneath. The trace opens itself the moment a run starts.
- */
+/** Compact run input and the Playground-only step-oriented details panel. */
 export function RunDock({
   session,
   runInput,
   onRunInput,
   issues,
   graph,
+  onShowNode,
 }: {
   session: Session;
   runInput: string;
   onRunInput: (next: string) => void;
   issues: string[];
   graph: Pick<WorkflowSpec, "nodes" | "edges">;
+  onShowNode: (nodeId: string) => void;
 }) {
   const { busy, runState, error, approval, runId, events, runActive } = session;
   const [openedManually, setOpenedManually] = useState(false);
+  const [hiddenRunId, setHiddenRunId] = useState<string | null>(null);
 
-  // While a run is live (or just failed) the trace is the point of the dock;
-  // after a finished run the author toggles it if they want it again.
-  const forced = Boolean(runActive) || Boolean(error);
-  const showTrace = forced || openedManually;
+  // Keep the details open through completion, but let the author dismiss a
+  // finished run without losing its events.
+  const forcedOpen =
+    Boolean(error) || runState === "failed" || runState === "expired";
+  const hasRunDetails = runId !== null || events.length > 0;
+  const runKey = runId ?? "draft";
+  const showRunDetails =
+    forcedOpen || runActive || openedManually || hasRunDetails;
+  const detailsExpanded =
+    forcedOpen || openedManually || (hasRunDetails && hiddenRunId !== runKey);
+  const nodeIds = new Set(graph.nodes.map((node) => node.id));
 
   const canRun =
     issues.length === 0 && !busy && !runActive && session.connection !== "uncertain" && session.connection !== "checking" && runInput.trim().length > 0;
@@ -82,14 +88,17 @@ export function RunDock({
           {runInput.length} / 5000
         </span>
 
-        {!showTrace && events.length ? (
+        {!showRunDetails && hasRunDetails ? (
           <Button
             variant="ghost"
             size="sm"
             className="shrink-0"
-            onClick={() => setOpenedManually(true)}
+            onClick={() => {
+              setHiddenRunId(null);
+              setOpenedManually(true);
+            }}
           >
-            Trace ({events.length})
+            Run details
           </Button>
         ) : null}
 
@@ -102,7 +111,11 @@ export function RunDock({
         <Button
           size="sm"
           className="shrink-0"
-          onClick={() => void session.start(runInput)}
+          onClick={() => {
+            setHiddenRunId(null);
+            setOpenedManually(true);
+            void session.start(runInput);
+          }}
           disabled={!canRun}
           title={issues[0]}
         >
@@ -110,66 +123,65 @@ export function RunDock({
         </Button>
       </div>
 
-      {showTrace ? (
+      {showRunDetails ? (
         <div className="border-t border-line">
           <div className="flex items-center justify-between gap-2 px-4 py-1.5">
-            <p className="font-mono text-[10px] text-muted uppercase">
-              Trace{runId ? ` · ${runId}` : ""}
-            </p>
-            <span className="flex items-center gap-2">
-              {!forced ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 px-2"
-                  onClick={() => {
+            <p className="text-xs font-medium text-ink">Run details</p>
+            {!forcedOpen ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="min-h-11 px-2"
+                aria-expanded={detailsExpanded}
+                onClick={() => {
+                  if (detailsExpanded) {
                     setOpenedManually(false);
-                  }}
-                >
-                  <ChevronDown className="size-3.5" aria-hidden />
-                  Hide
-                </Button>
-              ) : null}
-            </span>
+                    setHiddenRunId(runKey);
+                  } else {
+                    setHiddenRunId(null);
+                    setOpenedManually(true);
+                  }
+                }}
+              >
+                <ChevronDown
+                  className={`size-3.5 transition-transform ${
+                    detailsExpanded ? "rotate-180" : ""
+                  }`}
+                  aria-hidden="true"
+                />
+                {detailsExpanded ? "Collapse" : "Show details"}
+              </Button>
+            ) : null}
           </div>
 
-          <div className="max-h-[38vh] min-h-[3.5rem] overflow-y-auto px-4 pb-3">
-            {error ? (
-              <p
-                role="alert"
-                className="mb-3 border-l-2 border-danger bg-danger/10 px-3 py-2 text-sm text-ink"
-              >
-                {error}
-              </p>
-            ) : null}
+          {approval ? (
+            <div className="px-4 pb-3">
+              <ApprovalCard
+                approval={approval}
+                editedArguments={session.editedArguments}
+                onEditedArguments={session.setEditedArguments}
+                busy={busy}
+                onDecide={(decision) => void session.decideApproval(decision)}
+              />
+            </div>
+          ) : null}
 
-            {approval ? (
-              <div className="mb-3">
-                <ApprovalCard
-                  approval={approval}
-                  editedArguments={session.editedArguments}
-                  onEditedArguments={session.setEditedArguments}
-                  busy={busy}
-                  onDecide={(decision) => void session.decideApproval(decision)}
-                />
-              </div>
-            ) : null}
-
-            {events.length ? (
-              <RunTrace events={events} />
-            ) : !error && !approval ? (
-              // The shared RunTrace empty state is hero-sized (min-h-72); the
-              // dock stays compact until there is something to show.
-              <p className="pb-2 font-mono text-[10px] text-muted uppercase">
-                No run events yet — start a run to see node entry, decisions,
-                and approvals.
-              </p>
-            ) : null}
+          <div hidden={!detailsExpanded}>
+            <RunDetailsPanel
+              key={runId ?? "draft"}
+              events={events}
+              runId={runId}
+              runState={runState}
+              busy={busy}
+              error={error}
+              nodeIds={nodeIds}
+              onShowNode={onShowNode}
+            />
           </div>
         </div>
       ) : null}
 
-      {!runState && !forced && !openedManually ? (
+      {!runState && !forcedOpen && !openedManually ? (
         <div className="px-4 pb-2">
           <Badge variant="neutral">Ready · mock tools only · no external side effects</Badge>
         </div>
