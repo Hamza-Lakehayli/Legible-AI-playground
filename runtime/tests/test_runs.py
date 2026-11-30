@@ -107,6 +107,15 @@ class _Connection:
 
     async def fetchval(self, query, *args):
         sql = " ".join(query.split())
+        if "SELECT events.payload ->> 'python'" in sql:
+            run_id, workspace, author = args
+            run = self.runs.get(run_id)
+            if not run or (run["workspace_id"], run["user_id"]) != (workspace, author):
+                return None
+            return next((
+                event["payload"]["python"] for event in self.events.get(run_id, [])
+                if event["type"] == "workflow.source"
+            ), None)
         if "SELECT id FROM runtime.runs" in sql:
             run = self.runs.get(args[0])
             return args[0] if run else None
@@ -244,6 +253,24 @@ def test_workflow_source_is_streamed_only_to_the_run_author(monkeypatch):
         shared = client.get(url, headers=_auth(teammate))
         assert "event: run.completed" in shared.text
         assert "event: workflow.source" not in shared.text
+        run_id = response.json()["run_id"]
+        source_url = f"/runs/{run_id}/source"
+        events = pool.connection.events[run_id]
+        snapshot = next(e["payload"]["python"] for e in events if e["type"] == "workflow.source")
+        count = len(events)
+        status_before = pool.connection.runs[run_id].copy()
+        for _ in range(2):
+            result = client.get(source_url, headers=_auth(author))
+            assert result.content == snapshot.encode()
+            assert result.headers["cache-control"] == "private, no-store"
+        assert client.get(source_url, headers=_auth(teammate)).status_code == 404
+        assert client.get(source_url, headers=_auth(_token(key, str(uuid4())))).status_code == 404
+        assert client.get(source_url).status_code == 401
+        assert len(events) == count
+        assert pool.connection.runs[run_id] == status_before
+        assert pool.connection.approvals == {}
+        pool.connection.runs["old-run"] = status_before.copy()
+        assert client.get("/runs/old-run/source", headers=_auth(author)).status_code == 404
 
 
 def test_persisted_run_stream_and_resume(monkeypatch) -> None:

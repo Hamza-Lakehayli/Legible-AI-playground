@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from asyncpg import Pool
 from fastapi import APIRouter, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .auth import verify_token
@@ -277,6 +277,28 @@ async def start_run(request: Request) -> dict:
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
     return {"run_id": run_id, "status": "queued"}
+
+
+@router.get("/runs/{run_id}/source", response_class=PlainTextResponse)
+async def run_source(run_id: str, request: Request) -> PlainTextResponse:
+    claims = _claims_from_request(request)
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        source = await conn.fetchval(
+            """SELECT events.payload ->> 'python'
+               FROM runtime.run_events AS events
+               JOIN runtime.runs AS runs ON runs.id = events.run_id
+               WHERE runs.id = $1 AND runs.workspace_id = $2::uuid
+                 AND runs.user_id = $3::uuid AND events.type = 'workflow.source'
+               ORDER BY events.seq LIMIT 1""",
+            run_id, claims["ws"], claims["sub"],
+        )
+    if not source:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "source not found")
+    return PlainTextResponse(source, headers={
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    })
 
 
 @router.get("/runs/{run_id}/events")
