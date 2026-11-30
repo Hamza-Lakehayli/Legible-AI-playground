@@ -141,6 +141,13 @@ class _Connection:
 
     async def fetchval(self, query, *args):
         sql = " ".join(query.split())
+        if sql.startswith("SELECT r.id FROM runtime.runs"):
+            approval = self.approvals.get(args[0])
+            return approval["run_id"] if approval and approval["workspace_id"] == args[1] else None
+        if sql.startswith("INSERT INTO runtime.approvals"):
+            approval_id, run_id, workspace_id, tool, arguments, risk, expires_in = args
+            await self.execute("INSERT INTO runtime.approvals", approval_id, run_id, workspace_id, tool, arguments, expires_in)
+            return self.approvals[approval_id]["expires_at"]
         if sql.startswith("INSERT INTO runtime.usage_daily"):
             workspace, day, limit = args
             count = self.usage.get((workspace, day), 0)
@@ -179,6 +186,9 @@ class _Connection:
 
     async def fetchrow(self, query, *args):
         sql = " ".join(query.split())
+        if sql.startswith("SELECT status, worker_id FROM runtime.runs"):
+            run = self.runs.get(args[0])
+            return {"status": run["status"], "worker_id": run.get("worker_id")} if run else None
         if sql.startswith("SELECT utc_now::date"):
             return {"day": datetime.now(timezone.utc).date(), "retry_after": 5}
         if sql.startswith("INSERT INTO runtime.run_events"):
@@ -210,7 +220,7 @@ class _Connection:
             approval = self.approvals.get(args[0])
             if not approval or approval["workspace_id"] != args[1]:
                 return None
-            return approval.copy()
+            return {**approval, "expired": approval["expires_at"] <= datetime.now(timezone.utc)}
         raise AssertionError(f"Unexpected fetchrow: {sql}")
 
     async def fetch(self, query, *args):
@@ -277,7 +287,7 @@ def test_workflow_source_is_streamed_only_to_the_run_author(monkeypatch):
     monkeypatch.setattr("app.main.close_pool", _no_op)
     monkeypatch.setattr("app.main.recover_interrupted_runs", _no_op)
 
-    async def workflow(run_id, _task, _graph, _agents, emit, set_status, *, finish):
+    async def workflow(run_id, _task, _graph, _agents, emit, set_status, *, finish, pause, resume):
         await finish(run_id, "completed", {"output": "done"})
 
     monkeypatch.setattr(runs, "execute_workflow", workflow)
@@ -338,7 +348,7 @@ def test_persisted_run_stream_and_resume(monkeypatch) -> None:
         ),
     )
 
-    async def fake_agent(run_id, _task_input, emit, set_status, *, finish):
+    async def fake_agent(run_id, _task_input, emit, set_status, *, finish, approval_writes):
         await emit(run_id, "message.delta", {"text": "Order checked."})
         await finish(run_id, "completed", {"tokens_in": 3, "tokens_out": 4})
 

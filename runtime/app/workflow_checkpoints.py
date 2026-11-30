@@ -37,6 +37,6 @@ async def claim_resume(conn: Connection, run_id: str, approval_id: str) -> Recor
              AND checkpoint.claimed_at IS NULL AND checkpoint.version = 1
              AND approval.id = checkpoint.approval_id AND approval.run_id = checkpoint.run_id
              AND approval.status IN ('approved', 'edited', 'rejected', 'expired')
-           RETURNING checkpoint.*, approval.status AS decision, approval.arguments""",
+           RETURNING checkpoint.*, approval.status AS decision, approval.arguments, approval.decided_by""",
         run_id, approval_id,
     )

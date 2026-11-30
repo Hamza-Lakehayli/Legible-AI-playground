@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .auth import verify_token
 from .builder import (
     AgentSpec,
+    WorkflowContinuation,
     WorkflowGraph,
     execute_agent_spec,
     execute_workflow,
@@ -24,7 +25,15 @@ from .builder import (
 )
 from .config import get_settings
 from .db import get_pool
-from .demos.governed_agent import TerminalWriteError, execute_governed_agent
+from .demos.governed_agent import (
+    ApprovalWrites,
+    TerminalWriteError,
+    _APPROVAL_TIMEOUT_SECONDS,
+    _mock_tool_result,
+    _tool_id,
+    execute_governed_agent,
+)
+from .workflow_checkpoints import claim_resume, save_checkpoint
 
 router = APIRouter()
 _tasks: set[asyncio.Task[None]] = set()
@@ -285,11 +294,189 @@ def _worker_callbacks(owner: UUID):
     return partial(_emit, owner=owner), partial(_set_status, owner=owner), partial(finish_run, owner=owner)
 
 
+async def _create_approval_locked(conn: Any, run_id: str, workspace_id: str, payload: dict):
+    expires_at = await conn.fetchval(
+        """INSERT INTO runtime.approvals
+               (id, run_id, workspace_id, tool, arguments, risk, status, expires_at)
+           VALUES ($1, $2, $3::uuid, $4, $5::jsonb, $6, 'pending',
+                   clock_timestamp() + $7 * interval '1 second')
+           RETURNING expires_at""",
+        payload["approval_id"], run_id, workspace_id, payload["tool"],
+        json.dumps(payload["arguments"]), payload["risk"], payload["expires_in"],
+    )
+    await _insert_event(conn, run_id, "approval.required", payload)
+    return expires_at
+
+
+async def _create_legacy_approval(run_id: str, workspace_id: str, payload: dict, *, owner: UUID) -> None:
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await _lock_owned_run(conn, run_id, owner)
+            await _create_approval_locked(conn, run_id, workspace_id, payload)
+            await conn.execute("UPDATE runtime.runs SET status = $2 WHERE id = $1", run_id, "waiting")
+
+
+async def _expire_legacy_approval(run_id: str, approval_id: str, *, owner: UUID) -> bool:
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await _lock_owned_run(conn, run_id, owner)
+            return bool(await conn.fetchval(
+                """UPDATE runtime.approvals SET status = 'expired'
+                   WHERE id = $1 AND run_id = $2 AND status = 'pending' RETURNING id""",
+                approval_id, run_id,
+            ))
+
+
+def _approval_writes(owner: UUID) -> ApprovalWrites:
+    return ApprovalWrites(partial(_create_legacy_approval, owner=owner), partial(_expire_legacy_approval, owner=owner))
+
+
+async def _pause_workflow(run_id: str, snapshot: WorkflowContinuation, *, owner: UUID) -> None:
+    approval_id = f"approval_{uuid4().hex}"
+    prepared = snapshot.prepared
+    payload = {
+        "approval_id": approval_id, "tool": prepared.tool, "arguments": prepared.arguments,
+        "risk": prepared.risk, "node": prepared.node, "expires_in": _APPROVAL_TIMEOUT_SECONDS,
+        "reason": "This action requires a human decision.",
+    }
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await _lock_owned_run(conn, run_id, owner)
+            workspace = await conn.fetchval("SELECT workspace_id FROM runtime.runs WHERE id = $1", run_id)
+            expires_at = await _create_approval_locked(conn, run_id, str(workspace), payload)
+            if not await save_checkpoint(conn, run_id, approval_id, expires_at, snapshot.model_dump(mode="json")):
+                raise RuntimeError("Could not save workflow approval checkpoint")
+            await conn.execute(
+                "UPDATE runtime.runs SET status = 'waiting', worker_id = NULL, lease_until = NULL WHERE id = $1",
+                run_id,
+            )
+
+
+class InvalidWorkflowCheckpoint(ValueError):
+    """A saved boundary cannot safely be resumed."""
+
+
+def _load_continuation(row: Any) -> WorkflowContinuation:
+    try:
+        data = json.loads(row["snapshot"])
+        if row["version"] != 1 or not isinstance(data, dict) or type(data.get("version")) is not int:
+            raise ValueError("Unsupported checkpoint version")
+        snapshot = WorkflowContinuation.model_validate(data)
+        validate_graph(snapshot.graph, snapshot.agents)
+        node = next(node for node in snapshot.graph.nodes if node.id == snapshot.node_id)
+        prepared, agent = snapshot.prepared, snapshot.agent
+        if prepared.node.get("id") != node.id or prepared.tool != row["tool"]:
+            raise ValueError("Prepared call does not match the saved approval")
+        validate_tool_arguments(prepared.tool, prepared.arguments)
+        if node.type == "agent" and agent is not None:
+            spec = snapshot.agents[node.config["agentId"]]
+            call = agent.calls[agent.next_index - 1]
+            if (
+                call["id"] != agent.call_id or _tool_id(call["function"]["name"]) != prepared.tool
+                or prepared.tool not in spec.tools
+            ):
+                raise ValueError("Invalid saved agent call")
+        elif node.type != "tool" or agent is not None or node.config.get("tool") != prepared.tool:
+            raise ValueError("Invalid saved tool node")
+        if prepared.execution_key != f"{snapshot.steps}:{agent.tool_calls if agent else 0}":
+            raise ValueError("Invalid execution key")
+        return snapshot
+    except (TypeError, KeyError, IndexError, StopIteration, ValueError) as exc:
+        raise InvalidWorkflowCheckpoint("Workflow checkpoint could not be restored") from exc
+
+
+async def _claim_workflow_resume(run_id: str):
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            run = await conn.fetchrow("SELECT status, worker_id FROM runtime.runs WHERE id = $1 FOR UPDATE", run_id)
+            if not run or run["status"] != "waiting" or run["worker_id"] is not None:
+                return None
+            row = await conn.fetchrow(
+                """SELECT c.snapshot, c.version, c.claimed_at, a.id, a.tool, a.status
+                   FROM runtime.workflow_checkpoints c JOIN runtime.approvals a
+                     ON a.id = c.approval_id AND a.run_id = c.run_id
+                   WHERE c.run_id = $1 FOR UPDATE OF a""",
+                run_id,
+            )
+            if row is None or row["status"] == "pending" or row["claimed_at"] is not None:
+                return None
+            snapshot = _load_continuation(row)
+            approval = await claim_resume(conn, run_id, row["id"])
+            if approval is None:
+                return None
+            decision = approval["decision"]
+            prepared = snapshot.prepared
+            resolution = {
+                "approval_id": approval["approval_id"], "decision": decision, "node": prepared.node,
+                "arguments": json.loads(approval["arguments"]) if decision == "edited" else None,
+                "decided_by": str(approval["decided_by"]) if approval["decided_by"] else None,
+            }
+            if decision in {"rejected", "expired"}:
+                await _insert_event(conn, run_id, "approval.resolved", resolution)
+                outcome = "failed" if decision == "rejected" else "expired"
+                await _finish_locked(conn, run_id, outcome, {
+                    "code": decision, "message": "The requested action was not executed.",
+                })
+                return None
+
+            try:
+                arguments = validate_tool_arguments(prepared.tool, json.loads(approval["arguments"]))
+            except (ValueError, TypeError) as exc:
+                raise InvalidWorkflowCheckpoint("Invalid saved approval arguments") from exc
+            existing = await conn.fetchval(
+                """SELECT result FROM runtime.workflow_tool_executions
+                   WHERE run_id = $1 AND execution_key = $2""",
+                run_id, prepared.execution_key,
+            )
+            if existing is None:
+                result = _mock_tool_result(prepared.tool, arguments)
+                await conn.execute(
+                    """INSERT INTO runtime.workflow_tool_executions (run_id, execution_key, result)
+                       VALUES ($1, $2, $3::jsonb)""",
+                    run_id, prepared.execution_key, json.dumps(result),
+                )
+                await _insert_event(conn, run_id, "approval.resolved", resolution)
+                await _insert_event(conn, run_id, "tool.completed", {
+                    "tool": prepared.tool, "result": result, "node": prepared.node,
+                })
+            else:
+                result = json.loads(existing)
+
+            owner = uuid4()
+            await conn.execute(
+                f"""UPDATE runtime.runs SET status = 'running', worker_id = $2,
+                       lease_until = {_LEASE_EXPIRY_SQL} WHERE id = $1""",
+                run_id, owner,
+            )
+            return owner, snapshot, result
+
+
+def _schedule_worker(worker, run_id: str, body, owner: UUID) -> None:
+    task = asyncio.create_task(_with_lease(worker, run_id, body, owner))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+
+
+async def _dispatch_workflow_resume(run_id: str) -> None:
+    claimed = await _claim_workflow_resume(run_id)
+    if claimed is None:
+        return
+    owner, snapshot, result = claimed
+    body = StartRunBody(kind="workflow", input=snapshot.input, graph=snapshot.graph, agents=snapshot.agents)
+    _schedule_worker(partial(_run_builder_worker, resume=(snapshot, result)), run_id, body, owner)
+
+
 async def _run_worker(run_id: str, task_input: str, *, owner: UUID) -> None:
     emit, set_status, finish = _worker_callbacks(owner)
     try:
         await set_status(run_id, "running")
-        await execute_governed_agent(run_id, task_input, emit, set_status, finish=finish)
+        await execute_governed_agent(
+            run_id, task_input, emit, set_status, finish=finish, approval_writes=_approval_writes(owner),
+        )
     except asyncio.CancelledError:
         raise
     except WorkerLeaseLost:
@@ -306,7 +493,10 @@ async def _run_worker(run_id: str, task_input: str, *, owner: UUID) -> None:
             logger.exception("Could not persist failure for run: %s", run_id)
 
 
-async def _run_builder_worker(run_id: str, body: StartRunBody, *, owner: UUID) -> None:
+async def _run_builder_worker(
+    run_id: str, body: StartRunBody, *, owner: UUID,
+    resume: tuple[WorkflowContinuation, dict] | None = None,
+) -> None:
     emit, set_status, finish = _worker_callbacks(owner)
     try:
         await set_status(run_id, "running")
@@ -314,7 +504,8 @@ async def _run_builder_worker(run_id: str, body: StartRunBody, *, owner: UUID) -
             from .workflow_source import workflow_source
 
             assert body.graph is not None
-            await emit(run_id, "workflow.source", {"python": workflow_source(body.graph, body.agents)})
+            if resume is None:
+                await emit(run_id, "workflow.source", {"python": workflow_source(body.graph, body.agents)})
             await execute_workflow(
                 run_id,
                 body.input,
@@ -323,10 +514,15 @@ async def _run_builder_worker(run_id: str, body: StartRunBody, *, owner: UUID) -
                 emit,
                 set_status,
                 finish=finish,
+                pause=partial(_pause_workflow, run_id, owner=owner),
+                resume=resume,
             )
         else:
             assert body.spec is not None
-            await execute_agent_spec(run_id, body.input, body.spec, emit, set_status, finish=finish)
+            await execute_agent_spec(
+                run_id, body.input, body.spec, emit, set_status, finish=finish,
+                approval_writes=_approval_writes(owner),
+            )
     except asyncio.CancelledError:
         raise
     except WorkerLeaseLost:
@@ -390,11 +586,9 @@ async def start_run(request: Request) -> dict:
             })
 
     if body.kind == "workflow" or body.spec is not None:
-        task = asyncio.create_task(_with_lease(_run_builder_worker, run_id, body, owner))
+        _schedule_worker(_run_builder_worker, run_id, body, owner)
     else:
-        task = asyncio.create_task(_with_lease(_run_worker, run_id, body.input, owner))
-    _tasks.add(task)
-    task.add_done_callback(_tasks.discard)
+        _schedule_worker(_run_worker, run_id, body.input, owner)
     return {"run_id": run_id, "status": "queued"}
 
 
@@ -515,8 +709,16 @@ async def resolve_approval(approval_id: str, request: Request, body: ApprovalBod
     expired = False
     async with pool.acquire() as conn:
         async with conn.transaction():
+            run_id = await conn.fetchval(
+                """SELECT r.id FROM runtime.runs r JOIN runtime.approvals a ON a.run_id = r.id
+                   WHERE a.id = $1 AND a.workspace_id = $2::uuid AND r.workspace_id = $2::uuid
+                   FOR UPDATE OF r""",
+                approval_id, claims["ws"],
+            )
+            if run_id is None:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "approval not found")
             approval = await conn.fetchrow(
-                """SELECT id, run_id, tool, arguments, status, expires_at
+                """SELECT id, run_id, tool, arguments, status, expires_at <= clock_timestamp() AS expired
                    FROM runtime.approvals
                    WHERE id = $1 AND workspace_id = $2::uuid
                    FOR UPDATE""",
@@ -527,7 +729,7 @@ async def resolve_approval(approval_id: str, request: Request, body: ApprovalBod
                 raise HTTPException(status.HTTP_404_NOT_FOUND, "approval not found")
             if approval["status"] != "pending":
                 raise HTTPException(status.HTTP_409_CONFLICT, "approval is no longer pending")
-            if approval["expires_at"].timestamp() <= time.time():
+            if approval["expired"]:
                 await conn.execute(
                     """UPDATE runtime.approvals SET status = 'expired'
                        WHERE id = $1 AND status = 'pending'""",
@@ -557,6 +759,10 @@ async def resolve_approval(approval_id: str, request: Request, body: ApprovalBod
                     json.dumps(arguments),
                     claims["sub"],
                 )
+    try:
+        await _dispatch_workflow_resume(run_id)
+    except Exception:
+        logger.exception("Could not dispatch approval decision for run: %s", run_id)
     if expired:
         raise HTTPException(status.HTTP_410_GONE, "approval has expired")
     return {"approval_id": approval_id, "status": body.decision}
