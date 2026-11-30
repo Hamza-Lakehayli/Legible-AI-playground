@@ -1,0 +1,83 @@
+/** Run in isolated desktop and mobile Playwright contexts. */
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- Playwright MCP entry function.
+async function verifyReviewRunRecovery(current) {
+  const browser = current.context().browser();
+  for (const width of [1440, 390]) {
+    const context = await browser.newContext({ viewport: { width, height: 900 } });
+    try {
+      await verify(await context.newPage());
+    } finally {
+      await context.close();
+    }
+  }
+  return "Desktop and mobile: token retry, active reload, terminal fallback, dismissal, separate source pointer, and single POST passed.";
+
+  async function verify(page) {
+  const baseUrl = "http://127.0.0.1:3001";
+  const active = "legible.activeRun";
+  const source = "legible.lastWorkflowSourceRun";
+  let tokenRequests = 0;
+  let starts = 0;
+  let finishSavedRun = false;
+  await page.route(`${baseUrl}/healthz`, (route) => route.fulfill({ json: { ok: true } }));
+  await page.route(`${baseUrl}/api/playground/token`, (route) => {
+    tokenRequests++;
+    return tokenRequests === 1
+      ? route.fulfill({ status: 503, json: { error: "Fixture token service unavailable" } })
+      : route.fulfill({ json: { token: "fixture", expiresAt: Date.now() / 1000 + 600, runtimeUrl: baseUrl } });
+  });
+  await page.route(`${baseUrl}/runs`, (route) => {
+    if (route.request().method() !== "POST") throw new Error("Unexpected run creation method");
+    starts++;
+    return route.fulfill({ status: 201, json: { run_id: "new-run" } });
+  });
+  await page.route(/\/runs\/[^/]+\/events$/, (route) => {
+    const id = route.request().url().split("/").at(-2);
+    if (id === "inaccessible") return route.fulfill({ status: 404, json: { detail: "run not found" } });
+    const terminal = finishSavedRun || id === "new-run";
+    const started = `event: run.started\ndata: ${JSON.stringify({
+      run_id: id, seq: 1, type: "run.started", payload: {}, ts: 1,
+    })}\n\n`;
+    return route.fulfill({
+      contentType: "text/event-stream",
+      body: terminal ? 'event: stream.end\ndata: {"status":"completed"}\n\n' : started,
+    });
+  });
+
+  const canvas = page.locator('.react-flow__node[data-id="node_agent"]');
+  const readyToRun = page.getByRole("button", { name: "Run workflow", exact: true });
+  await page.goto(`${baseUrl}/playground`);
+  await canvas.waitFor();
+  await page.evaluate(([active, source]) => {
+    sessionStorage.setItem(active, JSON.stringify({ runId: "saved-run" }));
+    sessionStorage.setItem(source, "previous-source");
+  }, [active, source]);
+  const reconnect = page.waitForResponse(`${baseUrl}/runs/saved-run/events`);
+  await page.reload();
+  await reconnect;
+  if (tokenRequests !== 2 || starts !== 0) throw new Error("Saved run did not retry token retrieval without creating a run");
+  finishSavedRun = true;
+  await page.reload();
+  await readyToRun.waitFor();
+  await page.waitForFunction((key) => sessionStorage.getItem(key) === null, active);
+  if (starts !== 0) throw new Error("A reload created a run");
+
+  await page.evaluate((key) => sessionStorage.setItem(key, JSON.stringify({ runId: "inaccessible" })), active);
+  await page.reload();
+  const dismiss = page.getByRole("button", { name: "Dismiss saved run" });
+  await dismiss.waitFor();
+  await page.getByText(/Could not reopen the saved run: run not found/).waitFor();
+  await dismiss.click();
+  await page.waitForFunction(([active, source]) => (
+    sessionStorage.getItem(active) === null && sessionStorage.getItem(source) === "previous-source"
+  ), [active, source]);
+
+  await page.evaluate((key) => sessionStorage.setItem(key, "{broken"), active);
+  await page.reload();
+  await page.getByText(/An invalid saved run was removed/).waitFor();
+  await page.waitForFunction((key) => sessionStorage.getItem(key) === null, active);
+  await readyToRun.click();
+  await page.getByText("Completed", { exact: true }).waitFor();
+  if (starts !== 1) throw new Error(`Expected one creation POST; got ${starts}`);
+  }
+}

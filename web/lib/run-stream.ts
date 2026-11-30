@@ -76,7 +76,7 @@ function backoff(delay: number, signal: AbortSignal) {
 }
 
 export async function watchRunStream(options: StreamOptions): Promise<void> {
-  const { signal } = options;
+  const { request, signal } = options;
   let cursor = 0;
   let delay = 1000;
   let refreshed = false;
@@ -86,7 +86,7 @@ export async function watchRunStream(options: StreamOptions): Promise<void> {
     try {
       auth = await options.issueToken();
       if (signal.aborted) return;
-      const response = await options.request(
+      const response = await request(
         `${auth.runtimeUrl.replace(/\/$/, "")}/runs/${encodeURIComponent(options.runId)}/events`,
         { headers: { Authorization: `Bearer ${auth.token}`, "Last-Event-ID": String(cursor) }, signal, cache: "no-store" },
       );

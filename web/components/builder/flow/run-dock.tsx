@@ -154,6 +154,14 @@ export function RunDock({
             ) : null}
           </div>
 
+          {session.canDismissSavedRun ? (
+            <div className="px-4 pb-2">
+              <Button variant="secondary" size="sm" className="min-h-11" onClick={session.dismissSavedRun}>
+                Dismiss saved run
+              </Button>
+            </div>
+          ) : null}
+
           {approval ? (
             <div className="px-4 pb-3">
               <ApprovalCard
