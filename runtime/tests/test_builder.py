@@ -40,7 +40,6 @@ def _setup(monkeypatch, pool):
 
 def _patch_pool(monkeypatch, pool):
     monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
-    monkeypatch.setattr(builder, "get_pool", lambda: _async_value(pool))
     monkeypatch.setattr(governed_agent, "get_pool", lambda: _async_value(pool))
 
 
@@ -156,6 +155,26 @@ def test_model_deadline_failure_is_terminal_and_node_attributed(monkeypatch):
     assert emitted[-1][1]["node"]["id"] == "llm"
     assert "60s budget" in emitted[-1][1]["message"]
     assert not any(kind == "run.completed" for kind, _ in emitted)
+
+
+def test_workflow_terminal_write_failure_is_not_a_second_outcome(monkeypatch):
+    pool = _Pool()
+    run_id, workspace_id = f"run_{uuid4().hex}", str(uuid4())
+    _seed_run(pool, run_id, workspace_id)
+    _patch_pool(monkeypatch, pool)
+    graph = _graph([_node("start", "start"), _node("end", "end")], [_edge("start", "end")])
+    attempted = []
+
+    async def finish(run_id, outcome, payload):
+        attempted.append((outcome, payload["output"]))
+        raise governed_agent.TerminalWriteError("fixture terminal write failure")
+
+    async def emit(run_id, kind, payload):
+        assert not kind.startswith("run.")
+
+    with pytest.raises(governed_agent.TerminalWriteError):
+        asyncio.run(builder.execute_workflow(run_id, "test", graph, {}, emit, _no_op, finish=finish))
+    assert attempted == [("completed", "test")]
 
 
 def test_workflow_fallback_records_serving_model_and_completes(monkeypatch):

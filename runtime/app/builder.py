@@ -13,14 +13,15 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
 
-from .db import get_pool
 from .demos.governed_agent import (
     _TOOLS,
     _agent_loop,
+    _finish,
     _invoke_tool,
     _load_run_scope,
     _request_completion,
     _tool_id,
+    TerminalWriter,
     TimeLimitExceeded,
     ToolRejected,
     validate_tool_arguments,
@@ -170,6 +171,8 @@ async def execute_agent_spec(
     spec: AgentSpec,
     emit,
     set_status,
+    *,
+    finish: TerminalWriter | None = None,
 ) -> None:
     workspace_id, user_id = await _load_run_scope(run_id)
     messages = [
@@ -188,17 +191,17 @@ async def execute_agent_spec(
             model=spec.model,
             policy_for=_spec_policy(spec),
             finalize=True,
+            finish=finish,
         )
     except TimeLimitExceeded:
-        await emit(
+        await _finish(
             run_id,
-            "run.failed",
+            "failed",
             {
                 "code": "time_limit",
                 "message": "The run exceeded its execution time limit.",
-            },
+            }, emit, set_status, finish,
         )
-        await set_status(run_id, "failed", finished=True)
 
 
 def _render_template(template: str, state: dict[str, str]) -> str:
@@ -230,6 +233,7 @@ async def execute_workflow(
     set_status,
     *,
     local_approval=None,
+    finish: TerminalWriter | None = None,
 ) -> None:
     validate_graph(graph, agents)
     workspace_id, user_id = (
@@ -404,66 +408,45 @@ async def execute_workflow(
             {"input": task_input, "last": ""},
             {"recursion_limit": MAX_STEPS + 2},
         )
-        await emit(
-            run_id,
-            "run.completed",
-            {
-                "output": state["last"][:1000],
-                "steps": steps,
-                "tokens_in": tokens_in,
-                "tokens_out": tokens_out,
-            },
-        )
-        if local_approval is None:
-            pool = await get_pool()
-            if pool is None:
-                raise RuntimeError("Runtime database is not configured")
-            async with pool.acquire() as conn:
-                await conn.execute(
-                    """UPDATE runtime.runs
-                       SET status = 'completed', tokens_in = $2, tokens_out = $3,
-                           ended_at = now()
-                       WHERE id = $1""",
-                    run_id,
-                    tokens_in,
-                    tokens_out,
-                )
-
     except ToolRejected as exc:
         final_status = "failed" if exc.decision == "rejected" else "expired"
-        await emit(
+        await _finish(
             run_id,
-            "run.failed" if exc.decision == "rejected" else "run.expired",
+            final_status,
             {
                 "code": exc.decision,
                 "message": "The requested action was not executed.",
-            },
+            }, emit, set_status, finish,
         )
-        await set_status(run_id, final_status, finished=True)
     except TimeLimitExceeded as exc:
-        await emit(
+        await _finish(
             run_id,
-            "run.failed",
-            {"code": "step_limit", "message": str(exc)},
+            "failed",
+            {"code": "step_limit", "message": str(exc)}, emit, set_status, finish,
         )
-        await set_status(run_id, "failed", finished=True)
     except Exception as exc:  # surfaced in the trace, never swallowed
         from .model_requests import ModelRequestError
 
         logger.exception("Workflow run failed: %s", run_id)
-        await emit(
+        await _finish(
             run_id,
-            "run.failed",
+            "failed",
             {
                 "code": "node_error",
                 "message": str(exc) if isinstance(exc, ModelRequestError) else "The workflow node failed.",
                 "node": _node_ref(current) if current else None,
                 "attempts": exc.attempts if isinstance(exc, ModelRequestError) else [],
-            },
+            }, emit, set_status, finish,
         )
-        # Persist the terminal event before exposing terminal status: otherwise
-        # an SSE reader can observe 'failed' and close before this event exists.
-        await set_status(run_id, "failed", finished=True)
+    else:
+        await _finish(
+            run_id, "completed", {
+                "output": state["last"][:1000],
+                "steps": steps,
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+            }, emit, set_status, finish,
+        )
 
 
 async def _invoke_tool_node(

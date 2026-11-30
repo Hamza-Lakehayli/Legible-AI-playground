@@ -266,21 +266,19 @@ async def _run_builder_worker(run_id: str, body: StartRunBody) -> None:
                 body.agents,
                 _emit,
                 _set_status,
+                finish=finish_run,
             )
         else:
             assert body.spec is not None
-            await execute_agent_spec(run_id, body.input, body.spec, _emit, _set_status)
+            await execute_agent_spec(run_id, body.input, body.spec, _emit, _set_status, finish=finish_run)
     except asyncio.CancelledError:
         raise
+    except TerminalWriteError:
+        logger.exception("Could not persist outcome for run: %s", run_id)
     except Exception as exc:
         logger.exception("Builder run failed: %s", run_id)
         try:
-            await _emit(
-                run_id,
-                "run.failed",
-                _failure_payload(exc),
-            )
-            await _set_status(run_id, "failed", finished=True)
+            await finish_run(run_id, "failed", _failure_payload(exc))
         except Exception:
             logger.exception("Could not persist failure for run: %s", run_id)
 

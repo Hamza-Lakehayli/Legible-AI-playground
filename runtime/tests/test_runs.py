@@ -272,11 +272,10 @@ def test_workflow_source_is_streamed_only_to_the_run_author(monkeypatch):
     monkeypatch.setattr("app.main.close_pool", _no_op)
     monkeypatch.setattr("app.main.recover_interrupted_runs", _no_op)
 
-    async def finish(run_id, _task, _graph, _agents, emit, set_status):
-        await emit(run_id, "run.completed", {"output": "done"})
-        await set_status(run_id, "completed", finished=True)
+    async def workflow(run_id, _task, _graph, _agents, emit, set_status, *, finish):
+        await finish(run_id, "completed", {"output": "done"})
 
-    monkeypatch.setattr(runs, "execute_workflow", finish)
+    monkeypatch.setattr(runs, "execute_workflow", workflow)
     with TestClient(app) as client:
         response = client.post("/runs", headers=_auth(author), json={
             "kind": "workflow", "input": "test",
