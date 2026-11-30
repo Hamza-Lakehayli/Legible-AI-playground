@@ -372,6 +372,10 @@ async def _agent_loop(
         raise RuntimeError("Runtime database is not configured")
 
     policy_for = policy_for or _default_policy
+    allowed_tools = {
+        _tool_id(schema["function"]["name"])
+        for schema in (_TOOLS if tool_schemas is None else tool_schemas)
+    }
     max_tool_calls = _MAX_TOOL_CALLS if max_tool_calls is None else max_tool_calls
     max_duration = _MAX_DURATION_SECONDS if max_duration is None else max_duration
     tokens_in = 0
@@ -437,6 +441,18 @@ async def _agent_loop(
                 raise RuntimeError("The run reached its tool-call limit")
             function = call.get("function") or {}
             tool = _tool_id(function.get("name", ""))
+            if tool is None or tool not in allowed_tools:
+                await emit(
+                    run_id,
+                    "tool.denied",
+                    _attributed({"tool": tool, "reason": "Tool is not enabled for this agent."}, node),
+                )
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": json.dumps({"error": "tool not enabled"}),
+                })
+                continue
             try:
                 raw_arguments = function.get("arguments", "{}")
                 if isinstance(raw_arguments, str):

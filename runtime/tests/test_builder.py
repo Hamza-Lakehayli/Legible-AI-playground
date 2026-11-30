@@ -79,6 +79,51 @@ def _edge(source, target, label=None):
     }
 
 
+@pytest.mark.parametrize(
+    ("selection", "allowed"), [(None, True), ([], False), ([0], False), ([1], True)],
+)
+def test_agent_loop_enforces_selected_tools(monkeypatch, selection, allowed):
+    reply = {
+        "role": "assistant",
+        "tool_calls": [{
+            "id": "refund-1",
+            "function": {"name": "orders_refund", "arguments": '{"order_id":"4821","amount":"49.90"}'},
+        }],
+    }
+    replies = iter([reply, {"content": "Done"}])
+    emitted = []
+
+    async def completion(messages, **kwargs):
+        return {"choices": [{"message": next(replies)}]}
+
+    async def emit(run_id, kind, payload):
+        emitted.append((kind, payload))
+
+    async def approve(run_id, workspace, user, tool, arguments, emit, set_status, *, node):
+        assert allowed
+        return "approved", arguments
+
+    async def set_status(run_id, value):
+        pass
+
+    monkeypatch.setattr(governed_agent, "_request_completion", completion)
+    schemas = None if selection is None else [governed_agent._TOOLS[i] for i in selection]
+    messages = []
+    asyncio.run(governed_agent._agent_loop(
+        "run", messages, workspace_id="workspace", user_id="user",
+        emit=emit, set_status=set_status, tool_schemas=schemas, finalize=False,
+        local_approval=approve,
+    ))
+    events = {kind for kind, _ in emitted}
+    if allowed:
+        assert {"tool.requested", "tool.completed"} <= events
+    else:
+        assert "tool.denied" in events
+        assert events.isdisjoint({"tool.requested", "approval.required", "tool.completed"})
+        assert messages[-1]["tool_call_id"] == "refund-1"
+        assert "error" in json.loads(messages[-1]["content"])
+
+
 def test_model_deadline_failure_is_terminal_and_node_attributed(monkeypatch):
     from app.model_requests import ModelRequestError
 
