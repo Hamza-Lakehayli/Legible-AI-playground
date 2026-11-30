@@ -30,6 +30,7 @@ def _setup(monkeypatch, pool):
         lambda: SimpleNamespace(
             runtime_token_public_key=_b64(public_key),
             nvidia_model="test-model",
+            max_active_runs=8,
         ),
     )
     monkeypatch.setattr("app.main.close_pool", _no_op)

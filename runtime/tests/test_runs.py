@@ -60,12 +60,15 @@ class _Connection:
         self.runs = {}
         self.events = {}
         self.approvals = {}
+        self.usage = {}
 
     def transaction(self):
         return _Transaction()
 
     async def execute(self, query, *args):
         sql = " ".join(query.split())
+        if sql.startswith("SELECT pg_advisory_xact_lock"):
+            return
         if sql.startswith("INSERT INTO runtime.runs"):
             run_id, workspace_id, user_id, demo, model = args
             self.runs[run_id] = {
@@ -128,6 +131,15 @@ class _Connection:
 
     async def fetchval(self, query, *args):
         sql = " ".join(query.split())
+        if sql.startswith("INSERT INTO runtime.usage_daily"):
+            workspace, day, limit = args
+            count = self.usage.get((workspace, day), 0)
+            if count < limit:
+                self.usage[(workspace, day)] = count + 1
+                return count + 1
+            return None
+        if sql.startswith("SELECT count(*) FROM runtime.runs"):
+            return sum(run["status"] in {"queued", "running", "waiting"} for run in self.runs.values())
         if "SELECT events.payload ->> 'python'" in sql:
             run_id, workspace, author = args
             run = self.runs.get(run_id)
@@ -154,6 +166,8 @@ class _Connection:
 
     async def fetchrow(self, query, *args):
         sql = " ".join(query.split())
+        if sql.startswith("SELECT utc_now::date"):
+            return {"day": datetime.now(timezone.utc).date(), "retry_after": 5}
         if sql.startswith("INSERT INTO runtime.run_events"):
             run_id, seq, event_type, payload = args
             event = {
@@ -248,7 +262,7 @@ def test_workflow_source_is_streamed_only_to_the_run_author(monkeypatch):
     teammate = _token(key, workspace)
     monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
     monkeypatch.setattr(runs, "get_settings", lambda: SimpleNamespace(
-        runtime_token_public_key=public_key, nvidia_model="test-model",
+        runtime_token_public_key=public_key, nvidia_model="test-model", max_active_runs=8,
     ))
     monkeypatch.setattr("app.main.close_pool", _no_op)
     monkeypatch.setattr("app.main.recover_interrupted_runs", _no_op)
@@ -311,6 +325,7 @@ def test_persisted_run_stream_and_resume(monkeypatch) -> None:
         lambda: SimpleNamespace(
             runtime_token_public_key=_b64(public_key),
             nvidia_model="test-model",
+            max_active_runs=8,
         ),
     )
 
@@ -522,6 +537,7 @@ def test_governed_agent_pauses_before_refund_and_resumes_after_decision(
         lambda: SimpleNamespace(
             runtime_token_public_key=_b64(public_key),
             nvidia_model="test-model",
+            max_active_runs=8,
         ),
     )
     calls = iter(

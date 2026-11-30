@@ -1,0 +1,90 @@
+import asyncio
+import os
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import asyncpg
+import httpx
+import pytest
+
+from app import runs
+from app.main import app
+from tests.test_runs import _async_value
+
+
+@pytest.mark.parametrize("case", ["quota", "capacity", "rollback"])
+def test_run_admission_transactions(monkeypatch, case):
+    url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Set LEGIBLE_TEST_DATABASE_URL to a migrated disposable database")
+    if urlsplit(url).path != "/legible_test":
+        raise RuntimeError("Admission tests require a disposable database named legible_test")
+
+    async def scenario():
+        pool = await asyncpg.create_pool(url, min_size=2, max_size=8)
+        workspaces = [uuid4() for _ in range(6)]
+        user = uuid4()
+        cap = 2 if case == "capacity" else 8
+        limit = 2 if case == "quota" else 60
+        dispatched = []
+
+        async def worker(run_id, task_input):
+            dispatched.append(run_id)
+
+        def claims(request, expected_demo=None):
+            return {
+                "ws": request.headers["fixture-workspace"], "sub": str(user),
+                "demo": "governed-agent", "limits": {"runs_per_day": limit},
+            }
+
+        monkeypatch.setattr(runs, "_claims_from_request", claims)
+        monkeypatch.setattr(runs, "_run_worker", worker)
+        monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
+        monkeypatch.setattr(runs, "get_settings", lambda: SimpleNamespace(
+            nvidia_model="fixture", max_active_runs=cap,
+        ))
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                base_url="http://runtime",
+            ) as client:
+                async def start(workspace):
+                    return await client.post("/runs", json={"input": "fixture"},
+                                             headers={"fixture-workspace": str(workspace)})
+
+                async def counts():
+                    return (
+                        await pool.fetchval("SELECT count(*) FROM runtime.runs WHERE workspace_id = ANY($1::uuid[])", workspaces),
+                        await pool.fetchval("SELECT coalesce(sum(runs), 0) FROM runtime.usage_daily WHERE workspace_id = ANY($1::uuid[])", workspaces),
+                    )
+
+                if case == "rollback":
+                    async def fail(*args):
+                        raise RuntimeError("fixture event insert failure")
+
+                    monkeypatch.setattr(runs, "_insert_event", fail)
+                    assert (await start(workspaces[0])).status_code == 500
+                    assert await counts() == (0, 0)
+                    assert not dispatched
+                    return
+
+                requests = [workspaces[0]] * 6 if case == "quota" else workspaces
+                responses = await asyncio.gather(*(start(ws) for ws in requests))
+                accepted = [response for response in responses if response.status_code == 201]
+                rejected = [response for response in responses if response.status_code != 201]
+                assert len(accepted) == 2
+                assert await counts() == (2, 2)
+                if case == "quota":
+                    assert all(r.status_code == 429 and int(r.headers["Retry-After"]) > 0 for r in rejected)
+                else:
+                    assert all(r.status_code == 503 and r.json()["detail"]["code"] == "run_capacity" for r in rejected)
+                    await pool.execute("UPDATE runtime.runs SET status = 'completed' WHERE id = $1", accepted[0].json()["run_id"])
+                    assert (await start(workspaces[0])).status_code == 201
+                    assert await counts() == (3, 3)
+        finally:
+            await pool.execute("DELETE FROM runtime.runs WHERE workspace_id = ANY($1::uuid[])", workspaces)
+            await pool.execute("DELETE FROM runtime.usage_daily WHERE workspace_id = ANY($1::uuid[])", workspaces)
+            await pool.close()
+
+    asyncio.run(scenario())

@@ -28,6 +28,7 @@ from .demos.governed_agent import execute_governed_agent
 router = APIRouter()
 _tasks: set[asyncio.Task[None]] = set()
 _TERMINAL = {"completed", "failed", "expired", "cancelled"}
+_ADMISSION_LOCK = 0x4C454749424C4501
 logger = logging.getLogger(__name__)
 
 
@@ -124,6 +125,38 @@ async def _emit(run_id: str, event_type: str, payload: dict) -> dict:
     async with pool.acquire() as conn:
         async with conn.transaction():
             return await _insert_event(conn, run_id, event_type, payload)
+
+
+async def _reserve_admission(conn: Any, workspace_id: str, limit: int, capacity: int) -> None:
+    await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", _ADMISSION_LOCK)
+    today = await conn.fetchrow(
+        """SELECT utc_now::date AS day,
+                  ceil(extract(epoch FROM utc_now::date + interval '1 day' - utc_now))::integer
+                      AS retry_after
+           FROM (SELECT clock_timestamp() AT TIME ZONE 'UTC' AS utc_now) AS clock"""
+    )
+    reserved = await conn.fetchval(
+        """INSERT INTO runtime.usage_daily (workspace_id, day, runs)
+           VALUES ($1::uuid, $2, 1)
+           ON CONFLICT (workspace_id, day) DO UPDATE SET runs = usage_daily.runs + 1
+           WHERE usage_daily.runs < $3
+           RETURNING runs""",
+        workspace_id, today["day"], limit,
+    )
+    if reserved is None:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS, "Daily workspace run limit reached",
+            headers={"Retry-After": str(today["retry_after"])},
+        )
+    active = await conn.fetchval(
+        "SELECT count(*) FROM runtime.runs WHERE status IN ('queued', 'running', 'waiting')"
+    )
+    if active >= capacity:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            {"code": "run_capacity", "message": "Runtime is at capacity. Try again shortly."},
+            headers={"Retry-After": "5"},
+        )
 
 
 async def _set_status(run_id: str, run_status: str, *, finished: bool = False) -> None:
@@ -233,7 +266,7 @@ async def _run_builder_worker(run_id: str, body: StartRunBody) -> None:
 @router.post("/runs", status_code=status.HTTP_201_CREATED)
 async def start_run(request: Request) -> dict:
     claims = _claims_from_request(request, expected_demo="governed-agent")
-    _runs_per_day(claims)
+    daily_limit = _runs_per_day(claims)
     try:
         body = StartRunBody.model_validate(await request.json())
     except (ValueError, ValidationError) as exc:
@@ -261,25 +294,19 @@ async def start_run(request: Request) -> dict:
     settings = get_settings()
 
     async with pool.acquire() as conn:
-        await conn.execute(
-            """INSERT INTO runtime.runs
-                   (id, workspace_id, user_id, demo, status, model)
-               VALUES ($1, $2::uuid, $3::uuid, $4, 'queued', $5)""",
-            run_id,
-            claims["ws"],
-            claims["sub"],
-            claims["demo"],
-            settings.nvidia_model,
-        )
-    await _emit(
-        run_id,
-        "run.started",
-        {
-            "demo": claims["demo"],
-            "model": settings.nvidia_model,
-            "kind": body.kind,
-        },
-    )
+        async with conn.transaction():
+            await _reserve_admission(conn, claims["ws"], daily_limit, settings.max_active_runs)
+            await conn.execute(
+                """INSERT INTO runtime.runs
+                       (id, workspace_id, user_id, demo, status, model)
+                   VALUES ($1, $2::uuid, $3::uuid, $4, 'queued', $5)""",
+                run_id, claims["ws"], claims["sub"], claims["demo"], settings.nvidia_model,
+            )
+            await _insert_event(conn, run_id, "run.started", {
+                "demo": claims["demo"],
+                "model": settings.nvidia_model,
+                "kind": body.kind,
+            })
 
     if body.kind == "workflow" or body.spec is not None:
         task = asyncio.create_task(_run_builder_worker(run_id, body))
