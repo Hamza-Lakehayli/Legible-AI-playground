@@ -89,6 +89,23 @@ def test_shared_deadline_cancels_fallback(monkeypatch):
     assert caught.value.attempts[-1]["error"] == "deadline exceeded"
 
 
+def test_stalled_primary_reserves_time_for_fallback(monkeypatch):
+    calls = []
+
+    async def handler(request):
+        model = json.loads(request.content)["model"]
+        calls.append(model)
+        if model == "primary":
+            await asyncio.Event().wait()
+        return httpx.Response(200, json={"choices": [{}]})
+
+    setup_client(monkeypatch, handler, fallback_model="secondary", model_request_budget_seconds=0.1)
+    assert run()["_trace"] == {"model": "secondary", "attempts": [
+        {"model": "primary", "error": "request timeout"}, {"model": "secondary"},
+    ]}
+    assert calls == ["primary", "secondary"]
+
+
 def test_external_cancellation_is_not_retried(monkeypatch):
     async def handler(request):
         raise asyncio.CancelledError

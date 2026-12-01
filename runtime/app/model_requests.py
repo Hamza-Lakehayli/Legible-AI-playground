@@ -41,19 +41,23 @@ async def _request_with_budget(body: dict[str, Any]) -> dict:
                     attempt: dict = {"model": model}
                     attempts.append(attempt)
                     try:
-                        response = await client.post(
-                            f"{settings.nvidia_base_url.rstrip('/')}/chat/completions",
-                            headers={"Authorization": f"Bearer {settings.nvidia_api_key}"},
-                            json={**body, "model": model},
-                            timeout=remaining,
-                        )
+                        # Leave time for the fallback even when the primary
+                        # connects successfully but never returns a response.
+                        attempt_budget = min(remaining, budget / 2) if index == 0 and len(models) == 2 else remaining
+                        async with asyncio.timeout(attempt_budget):
+                            response = await client.post(
+                                f"{settings.nvidia_base_url.rstrip('/')}/chat/completions",
+                                headers={"Authorization": f"Bearer {settings.nvidia_api_key}"},
+                                json={**body, "model": model},
+                                timeout=attempt_budget,
+                            )
                         response.raise_for_status()
                     except httpx.HTTPStatusError as exc:
                         status = exc.response.status_code
                         reason = f"HTTP {status}"
                         retryable = status == 429 or 500 <= status < 600
-                    except (httpx.TimeoutException, httpx.NetworkError) as exc:
-                        reason = "request timeout" if isinstance(exc, httpx.TimeoutException) else "connection error"
+                    except (TimeoutError, httpx.TimeoutException, httpx.NetworkError) as exc:
+                        reason = "connection error" if isinstance(exc, httpx.NetworkError) else "request timeout"
                         retryable = True
                     else:
                         try:

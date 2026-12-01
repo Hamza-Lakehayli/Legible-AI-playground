@@ -106,6 +106,9 @@ these variables skips database integration cases; CI requires them.
 of a primary request and at most one fallback attempt. Requests are cancelled on
 expiry; tool execution is never retried by this mechanism. Human approval waits
 are outside this request budget (existing run/approval limits still apply).
+When a fallback is configured, the primary can use at most half of this budget,
+so a stalled primary leaves time for the fallback. With no fallback, the primary
+can use the full budget.
 
 `FALLBACK_MODEL` is optional and unset by default. Configure only a model supporting
 the same tools; a smaller model may behave differently. Only 429, 5xx, network
