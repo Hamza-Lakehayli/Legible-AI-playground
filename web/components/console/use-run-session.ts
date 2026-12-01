@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { RunStateKind } from "@/components/console/run-state";
-import { createRunClient, LAST_WORKFLOW_SOURCE_RUN, responseError, RunCreationUncertain, type ConnectionState } from "@/lib/run-client";
+import { createRunClient, LAST_WORKFLOW_SOURCE_RUN, responseError, RunCreationUncertain, RuntimeTokenError, type ConnectionState } from "@/lib/run-client";
 import { isTerminalRunState, watchRunStream, type RunEvent, type TerminalRunState } from "@/lib/run-stream";
 
 export type { RunEvent } from "@/lib/run-stream";
@@ -16,6 +16,35 @@ export type Approval = {
 };
 
 const ACTIVE_RUN = "legible.activeRun";
+const PENDING_CREATION = "legible.pendingRunCreation";
+
+function pendingRequestId(raw: string | null): string | null {
+  try {
+    const value = JSON.parse(raw ?? "null");
+    return typeof value?.requestId === "string" &&
+      /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value.requestId) &&
+      Number.isFinite(value.startedAt) ? value.requestId : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearPendingCreation(id: string) {
+  if (pendingRequestId(sessionStorage.getItem(PENDING_CREATION)) === id) sessionStorage.removeItem(PENDING_CREATION);
+}
+
+function retryLookup(signal: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) return resolve();
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, 1000);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
 
 function savedRunId(raw: string | null): string | null {
   if (raw === null) return null;
@@ -41,10 +70,10 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
   const [creationPending, setCreationPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [unavailableRun, setUnavailableRun] = useState<string | null>(null);
+  const [unavailableCreation, setUnavailableCreation] = useState<string | null>(null);
   const [client] = useState(() => createRunClient());
   const [connection, setConnection] = useState<ConnectionState>("idle");
   const startingRef = useRef(false);
-  const uncertainRef = useRef(false);
   const controllerRef = useRef<AbortController | null>(null);
   const bodyRef = useRef(buildBody);
 
@@ -54,7 +83,7 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
 
   const runActive = runState === "queued" || runState === "running" || runState === "waiting";
 
-  const watch = useCallback((id: string, signal: AbortSignal) => {
+  const watch = useCallback((id: string, signal: AbortSignal, requestId?: string) => {
     let sawSource = false;
     let reachedTerminal = false;
     const finish = (status: TerminalRunState) => {
@@ -63,13 +92,23 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
       setEditedArguments("");
       setRunState(status);
       setError(null);
-      if (sawSource) sessionStorage.setItem(LAST_WORKFLOW_SOURCE_RUN, id);
-      clearSavedRun(id);
+      try {
+        if (sawSource) sessionStorage.setItem(LAST_WORKFLOW_SOURCE_RUN, id);
+      } catch {
+        // The source is still available in the current stream.
+      }
+      try {
+        clearSavedRun(id);
+        if (requestId) clearPendingCreation(requestId);
+      } catch {
+        // Retain recoverable pointers if browser storage became unavailable.
+      }
     };
     const unavailable = (reason: string) => {
       if (reachedTerminal) return;
       setError(`Could not reopen the saved run: ${reason}`);
       setUnavailableRun(id);
+      if (requestId) setUnavailableCreation(requestId);
       setApproval(null);
       setEditedArguments("");
     };
@@ -118,34 +157,95 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
     });
   }, [client]);
 
+  const promote = useCallback((id: string, requestId: string, signal: AbortSignal) => {
+    if (signal.aborted) return;
+    try {
+      sessionStorage.setItem(ACTIVE_RUN, JSON.stringify({ runId: id, requestId }));
+      clearPendingCreation(requestId);
+    } catch {
+      // Keep the creation pointer recoverable when the active pointer cannot be written.
+    }
+    setRunId(id);
+    setRunState("queued");
+    setConnection("reachable");
+    void watch(id, signal, requestId);
+  }, [watch]);
+
+  const reconcile = useCallback(async (requestId: string, signal: AbortSignal) => {
+    setCreationPending(true);
+    setBusy(true);
+    setError("Checking whether the runtime accepted the saved run…");
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+    const expiresAt = Date.now() + 30_000;
+    let explanation = "The run could not be located.";
+    while (!deadline.aborted && Date.now() < expiresAt) {
+      try {
+        const id = await client.findCreatedRun(requestId, deadline);
+        if (id && !deadline.aborted) {
+          promote(id, requestId, signal);
+          setBusy(false);
+          setCreationPending(false);
+          return;
+        }
+      } catch (reason) {
+        if (reason instanceof RuntimeTokenError && [401, 403, 422].includes(reason.status)) {
+          explanation = "The saved run could not be accessed.";
+          break;
+        }
+      }
+      await retryLookup(deadline);
+    }
+    if (signal.aborted) return;
+    setUnavailableCreation(requestId);
+    setConnection("uncertain");
+    setError(`${explanation} Check Dashboard → Runs before starting another run.`);
+    setBusy(false);
+    setCreationPending(false);
+  }, [client, promote]);
+
   useEffect(() => {
     const mounted = new AbortController();
     queueMicrotask(() => {
       if (mounted.signal.aborted || startingRef.current) return;
-      const raw = sessionStorage.getItem(ACTIVE_RUN);
-      if (raw === null) return;
-      const id = savedRunId(raw);
-      if (!id) {
-        sessionStorage.removeItem(ACTIVE_RUN);
-        setError("An invalid saved run was removed. You can start a new workflow.");
+      let raw: string | null;
+      let pendingRaw: string | null;
+      try {
+        raw = sessionStorage.getItem(ACTIVE_RUN);
+        pendingRaw = sessionStorage.getItem(PENDING_CREATION);
+      } catch {
         return;
       }
+      const requestId = pendingRequestId(pendingRaw);
+      const id = savedRunId(raw);
+      if (raw !== null && !id) {
+        sessionStorage.removeItem(ACTIVE_RUN);
+        setError("An invalid saved run was removed. You can start a new workflow.");
+      }
+      if (pendingRaw !== null && !requestId) sessionStorage.removeItem(PENDING_CREATION);
       controllerRef.current = mounted;
-      setRunId(id);
-      setRunState("running");
-      void watch(id, mounted.signal);
+      if (id) {
+        setRunId(id);
+        setRunState("running");
+        const attachedRequest = JSON.parse(raw!).requestId;
+        void watch(id, mounted.signal, attachedRequest === requestId ? requestId ?? undefined : undefined);
+      } else if (requestId) {
+        void reconcile(requestId, mounted.signal);
+      }
     });
     return () => {
       mounted.abort();
       controllerRef.current?.abort();
     };
-  }, [watch]);
+  }, [reconcile, watch]);
 
   const dismissSavedRun = useCallback(() => {
-    if (!unavailableRun || unavailableRun !== runId) return;
+    if (!unavailableCreation && (!unavailableRun || unavailableRun !== runId)) return;
     controllerRef.current?.abort();
-    clearSavedRun(unavailableRun);
+    if (unavailableRun) clearSavedRun(unavailableRun);
+    if (unavailableCreation) clearPendingCreation(unavailableCreation);
     setUnavailableRun(null);
+    setUnavailableCreation(null);
+    setConnection("idle");
     setRunId(null);
     setRunState(null);
     setApproval(null);
@@ -153,10 +253,9 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
     setEvents([]);
     setError(null);
     setBusy(false);
-  }, [runId, unavailableRun]);
+  }, [runId, unavailableCreation, unavailableRun]);
 
   const retryConnection = useCallback(async (signal?: AbortSignal) => {
-    if (uncertainRef.current) return false;
     setConnection("checking");
     try {
       await client.checkConnection(process.env.NEXT_PUBLIC_RUNTIME_URL ?? "");
@@ -173,7 +272,13 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
   }, [client]);
 
   const start = useCallback(async (input: string) => {
-    if (startingRef.current || uncertainRef.current || sessionStorage.getItem(ACTIVE_RUN) !== null) return;
+    if (startingRef.current) return;
+    try {
+      if (sessionStorage.getItem(ACTIVE_RUN) !== null || sessionStorage.getItem(PENDING_CREATION) !== null) return;
+    } catch {
+      setError("Browser storage is required to safely start a workflow.");
+      return;
+    }
     startingRef.current = true;
     controllerRef.current?.abort();
     const controller = new AbortController();
@@ -187,23 +292,28 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
     setRunId(null);
     setRunState(null);
     setUnavailableRun(null);
+    let requestId: string | undefined;
     try {
       const body = structuredClone(bodyRef.current(input));
       if (!await retryConnection(controller.signal)) return;
       const auth = await client.issueToken();
       if (controller.signal.aborted) return;
-      const id = await client.createRun(auth, body);
-      if (controller.signal.aborted) return;
-      sessionStorage.setItem(ACTIVE_RUN, JSON.stringify({ runId: id }));
-      setRunId(id);
-      setRunState("queued");
-      void watch(id, controller.signal);
+      const nextId = crypto.randomUUID();
+      try {
+        sessionStorage.setItem(PENDING_CREATION, JSON.stringify({ requestId: nextId, startedAt: Date.now() }));
+      } catch {
+        throw new Error("Could not save the run request in browser storage. The workflow was not sent.");
+      }
+      requestId = nextId;
+      const id = await client.createRun(auth, { ...body, request_id: requestId });
+      promote(id, requestId, controller.signal);
     } catch (reason) {
       if (controller.signal.aborted) return;
-      if (reason instanceof RunCreationUncertain) {
-        uncertainRef.current = true;
-        setConnection("uncertain");
+      if (reason instanceof RunCreationUncertain && requestId) {
+        await reconcile(requestId, controller.signal);
+        return;
       }
+      if (requestId) clearPendingCreation(requestId);
       setError(reason instanceof Error ? reason.message : "Could not start the run.");
       setRunState("failed");
     } finally {
@@ -215,7 +325,7 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
         }
       }
     }
-  }, [client, retryConnection, watch]);
+  }, [client, promote, reconcile, retryConnection]);
 
   const decideApproval = useCallback(async (decision: "approved" | "edited" | "rejected") => {
     const signal = controllerRef.current?.signal;
@@ -251,6 +361,7 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
 
   return {
     events, runId, runState, approval, editedArguments, setEditedArguments, busy, error, connection,
-    retryConnection, runActive, creationPending, start, decideApproval, canDismissSavedRun: unavailableRun !== null, dismissSavedRun,
+    retryConnection, runActive, creationPending, start, decideApproval,
+    canDismissSavedRun: unavailableRun !== null || unavailableCreation !== null, dismissSavedRun,
   };
 }

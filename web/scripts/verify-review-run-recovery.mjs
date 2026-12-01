@@ -16,6 +16,7 @@ async function verifyReviewRunRecovery(current) {
   const baseUrl = "http://127.0.0.1:3001";
   const active = "legible.activeRun";
   const source = "legible.lastWorkflowSourceRun";
+  const pending = "legible.pendingRunCreation";
   let tokenRequests = 0;
   let starts = 0;
   let finishSavedRun = false;
@@ -26,16 +27,29 @@ async function verifyReviewRunRecovery(current) {
     return route.fulfill({ json: { ok: true } });
   });
   let submitted;
+  let holdPost = false;
+  let rejectPost = false;
+  let releasePost;
+  let lookupStatus = 200;
+  await page.route(`${baseUrl}/run-requests/*`, (route) => {
+    if (lookupStatus !== 200) return route.fulfill({ status: lookupStatus, json: { detail: "fixture unavailable" } });
+    if (route.request().method() !== "GET" || !route.request().url().endsWith(`/${submitted?.request_id}`)) {
+      throw new Error("Incorrect recovery lookup");
+    }
+    return route.fulfill({ json: { run_id: "new-run", status: "completed" } });
+  });
   await page.route(`${baseUrl}/api/playground/token`, (route) => {
     tokenRequests++;
     return tokenRequests === 1
       ? route.fulfill({ status: 503, json: { error: "Fixture token service unavailable" } })
       : route.fulfill({ json: { token: "fixture", expiresAt: Date.now() / 1000 + 600, runtimeUrl: baseUrl } });
   });
-  await page.route(`${baseUrl}/runs`, (route) => {
+  await page.route(`${baseUrl}/runs`, async (route) => {
     if (route.request().method() !== "POST") throw new Error("Unexpected run creation method");
     starts++;
     submitted = route.request().postDataJSON();
+    if (holdPost) await new Promise((resolve) => { releasePost = resolve; });
+    if (rejectPost) return route.fulfill({ status: 422, json: { detail: "Fixture rejection" } });
     return route.fulfill({ status: 201, json: { run_id: "new-run" } });
   });
   await page.route(/\/runs\/[^/]+\/events$/, (route) => {
@@ -98,5 +112,51 @@ async function verifyReviewRunRecovery(current) {
       !submitted.graph.nodes.some((node) => node.id === "node_agent")) {
     throw new Error("The submitted workflow or input changed during creation");
   }
+  holdPost = true;
+  const posted = page.waitForRequest((request) => request.url() === `${baseUrl}/runs`);
+  await readyToRun.click();
+  await posted;
+  await page.waitForFunction((key) => sessionStorage.getItem(key) !== null, pending);
+  const lookup = page.waitForResponse(/\/run-requests\//);
+  await page.reload();
+  await lookup;
+  await page.getByText("Completed", { exact: true }).waitFor();
+  if (starts !== 2) throw new Error("Reload repeated the creation POST");
+  holdPost = false;
+  releasePost?.();
+  await page.waitForFunction((key) => sessionStorage.getItem(key) === null, pending);
+
+  rejectPost = true;
+  await readyToRun.click();
+  await page.getByText("Fixture rejection", { exact: true }).waitFor();
+  await page.waitForFunction((key) => sessionStorage.getItem(key) === null, pending);
+  rejectPost = false;
+  await page.evaluate((key) => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (name, value) {
+      if (name === key) throw new DOMException("Fixture storage failure", "QuotaExceededError");
+      setItem.call(this, name, value);
+    };
+  }, pending);
+  await readyToRun.click();
+  await page.getByText(/workflow was not sent/).waitFor();
+  if (starts !== 3) throw new Error("Storage failure sent a creation request");
+
+  await page.reload();
+  await page.clock.install();
+  for (const status of [404, 503]) {
+    lookupStatus = status;
+    await page.evaluate((key) => sessionStorage.setItem(key, JSON.stringify({
+      requestId: crypto.randomUUID(), startedAt: Date.now(),
+    })), pending);
+    let attempts = 0;
+    const retried = page.waitForResponse((response) => /\/run-requests\//.test(response.url()) && ++attempts === 2);
+    await page.reload();
+    await retried;
+    await page.clock.fastForward(31_000);
+    await dismiss.click();
+    await page.waitForFunction((key) => sessionStorage.getItem(key) === null, pending);
+  }
+  if (starts !== 3) throw new Error("Unresolved lookups retried POST");
   }
 }

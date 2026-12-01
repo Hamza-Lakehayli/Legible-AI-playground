@@ -68,6 +68,19 @@ export function createRunClient(request: typeof fetch = fetch) {
     invalidateToken(token?: RuntimeToken) {
       if (!token || cached === token) cached = null;
     },
+    async findCreatedRun(requestId: string, signal: AbortSignal): Promise<string | null> {
+      const auth = await this.issueToken();
+      signal.throwIfAborted();
+      const response = await request(`${auth.runtimeUrl.replace(/\/$/, "")}/run-requests/${encodeURIComponent(requestId)}`, {
+        headers: { Authorization: `Bearer ${auth.token}` }, signal, cache: "no-store",
+      });
+      if (response.status === 404) return null;
+      if (response.status === 401) this.invalidateToken(auth);
+      if (!response.ok) throw new RuntimeTokenError(response.status, await responseError(response));
+      const body = await response.json();
+      if (typeof body?.run_id !== "string" || !body.run_id.trim()) throw new Error("Invalid run lookup response.");
+      return body.run_id;
+    },
     async readWorkflowSource(runId: string, signal: AbortSignal): Promise<string> {
       const auth = await this.issueToken();
       const response = await request(
