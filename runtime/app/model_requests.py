@@ -62,16 +62,24 @@ async def _request_with_budget(body: dict[str, Any]) -> dict:
                     else:
                         try:
                             result = response.json()
-                            if not isinstance(result, dict) or not isinstance(result.get("choices"), list) or not result["choices"]:
-                                raise ValueError
-                        except (ValueError, TypeError):
-                            attempt["error"] = "invalid model response"
-                            raise ModelRequestError("The model returned an invalid response.", attempts) from None
-                        served = result.get("model")
-                        return {**result, "_trace": {
-                            "model": served if isinstance(served, str) and served else model,
-                            "attempts": attempts,
-                        }}
+                            message = result["choices"][0]["message"]
+                            if not isinstance(message, dict):
+                                raise TypeError
+                        except (ValueError, TypeError, KeyError, IndexError):
+                            reason = "invalid model response"
+                        else:
+                            content = message.get("content")
+                            calls = message.get("tool_calls")
+                            if (isinstance(content, str) and content.strip()) or (
+                                body.get("tools") and isinstance(calls, list) and calls
+                            ):
+                                served = result.get("model")
+                                return {**result, "_trace": {
+                                    "model": served if isinstance(served, str) and served else model,
+                                    "attempts": attempts,
+                                }}
+                            reason = "empty model response"
+                        retryable = True
 
                     attempt["error"] = reason
                     if not retryable or index == len(models) - 1:

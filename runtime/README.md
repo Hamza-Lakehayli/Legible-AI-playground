@@ -112,7 +112,8 @@ can use the full budget.
 
 `FALLBACK_MODEL` is optional and unset by default. Configure only a model supporting
 the same tools; a smaller model may behave differently. Only 429, 5xx, network
-errors and request timeouts are eligible, and only with budget remaining. Trace
+errors, request timeouts, and unusable completion responses are eligible, and
+only with budget remaining. Trace
 events record attempted models, safe failure reasons and the serving model.
 
 The web run dock checks `/healthz` before minting a token. An unreachable service
