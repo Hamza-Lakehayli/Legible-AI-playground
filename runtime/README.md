@@ -16,7 +16,8 @@ Health: `GET /healthz`
 
 ## Endpoints
 
-- `POST /runs` — starts a governed-agent or builder workflow run with a signed Ed25519 bearer token and JSON input
+- `POST /runs` — starts a governed-agent or builder workflow run with a signed Ed25519 bearer token and JSON input. An optional UUID `request_id` is scoped to the workspace and author. An identical retry returns the original run and its current status without using quota again; changed input with the same ID returns `409`.
+- `GET /run-requests/{request_id}` — author-only lookup of an admitted request. Returns only the run ID and status, with `Cache-Control: private, no-store`.
 - `GET /runs/{id}/events` — persisted SSE stream, resumable with `Last-Event-ID`
 - `GET /runs/{id}/source` — immutable Python and workflow configuration when available; author-only, read-only, `no-store`
 - `POST /approvals/{id}` — resolve a workspace-scoped approval (`approved`, `edited` with validated arguments, or `rejected`)
@@ -34,9 +35,19 @@ treated as untrusted, and the refund policy still requires human approval.
   Pro 60), even if the run later fails. Quota returns `429` with the seconds to
   the next UTC day in `Retry-After`.
 - `MAX_ACTIVE_RUNS` defaults to `8` (allowed range `1–100`) across the runtime
-  database. Queued, running and waiting runs count until terminal. Capacity
+  database. `MAX_ACTIVE_RUNS_PER_WORKSPACE` defaults to `2`, with a minimum of
+  `1` and an effective maximum of `MAX_ACTIVE_RUNS`. Queued, running and waiting
+  runs count until terminal. Capacity
   returns `503`, `detail.code: "run_capacity"`, and a short `Retry-After`.
   Rejected starts use neither quota nor a run row.
+- SSE allows up to 32 open streams globally and 4 per workspace, including
+  terminal replay. Connections renew a 45-second database lease; disconnect
+  releases it. At capacity, the endpoint returns `503` and `Retry-After: 5`.
+  Reconnecting with `Last-Event-ID` continues from the last processed event.
+- The JSON byte caps are 512 KiB for run starts and 8 KiB for approval decisions;
+  over-limit requests return `413`. Hosted workflows validate node configuration
+  and tool arguments before persistence, retain only referenced agent specs, and
+  require explicit `auto` to skip approval on a direct tool node. Omitted policy is `ask`.
 - Hosted workflow approvals persist their permission request and continuation
   together. Restart preserves the same pending approval. Startup and a periodic
   scan handle recorded decisions and overdue waits. A conditional claim prevents
@@ -61,6 +72,7 @@ drain all live work, including durable approval waits.
 - `NVIDIA_BASE_URL` / `NVIDIA_MODEL` — optional endpoint and model overrides.
 - `ALLOWED_ORIGIN` — exact web origin allowed by CORS (default `http://localhost:3000`).
 - `MAX_ACTIVE_RUNS` — shared capacity (default 8).
+- `MAX_ACTIVE_RUNS_PER_WORKSPACE` — workspace capacity (default 2).
 
 The web app needs a generated `AUTH_SECRET`, the corresponding
 `RUNTIME_TOKEN_PRIVATE_KEY` PEM, a browser-reachable `NEXT_PUBLIC_RUNTIME_URL`,
@@ -99,6 +111,7 @@ events record attempted models, safe failure reasons and the serving model.
 
 The web run dock checks `/healthz` before minting a token. An unreachable service
 may be offline, misconfigured, or cold-starting; the UI does not guess which.
-Manual connection retries do not create runs. If a run-creation response is lost,
-check Dashboard → Runs before starting again; automatic creation retries are
-deliberately disabled to avoid duplicate side effects.
+Manual connection retries do not create runs. If a creation response is lost,
+the browser uses the read-only request lookup and never automatically repeats
+`POST /runs`. If lookup cannot confirm admission, check Dashboard → Runs before
+starting again.

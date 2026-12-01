@@ -70,6 +70,35 @@ drizzle/             generated migrations
    five-minute workspace-scoped tokens for starts, streams and approvals.
    The Code tab restores source with an author-only `GET /runs/{id}/source`.
 
+### Run creation and recovery
+
+Clicking **Run workflow** captures the graph and input immediately. Switching
+workflows is disabled while creation is pending. The browser records a creation
+UUID and timestamp before posting the request; it sends nothing if it cannot
+write that pointer. Run recovery storage contains only IDs and timestamps; the
+request body and bearer token stay out of browser storage.
+
+After a reload or lost response, the browser uses a read-only lookup for up to
+30 seconds. If no run can be recovered, it offers **Dismiss saved run** and
+directs the user to check **Dashboard → Runs** before starting another. The
+browser does not automatically repeat creation. Explicit quota or capacity
+rejections clear the pending pointer.
+
+### Authentication limits
+
+Each operation has independent ten-minute PostgreSQL windows shared across web
+instances. Login permits 10 attempts per normalized email and 300 globally;
+registration permits 5 per normalized email and 100 globally; token issuance
+permits 30 per authenticated user and 600 globally. Email counters use an HMAC
+derived from `AUTH_SECRET`. Keep that secret consistent across instances. The
+app does not use forwarded IP headers as identities.
+
+Denied credential checks use the ordinary invalid-login flow. Registration
+returns a generic temporary error. Token issuance returns `429` and
+`Retry-After` at capacity or `503` if the database limiter is unavailable.
+Hosting-edge limits are a separate control for traffic that has not reached the
+application; these limits do not configure them.
+
 Generate a paired Ed25519 key with the installed runtime dependencies and copy
 the values directly into the corresponding local environment files:
   ```powershell
@@ -85,3 +114,8 @@ set `DATABASE_URL` to that database, never to staging or production. Run
 From `web/`, set `REQUIRE_TEST_DATABASE=1` and run `pnpm test`. From `runtime/`,
 set `LEGIBLE_TEST_DATABASE_URL` to the same disposable URL and run
 `python -m pytest tests -q`. CI runs both suites without database skips.
+For the browser run-recovery fixture, build with
+`NEXT_PUBLIC_RUNTIME_URL=http://127.0.0.1:3001`, run `pnpm start --port 3001`,
+and use `scripts/verify-review-run-recovery.mjs` with Playwright. It uses mocked
+runtime requests. For auth checks, use disposable accounts and a local signing
+key, and point the web app at the same `legible_test` database.
