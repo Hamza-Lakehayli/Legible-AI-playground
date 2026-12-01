@@ -158,7 +158,10 @@ class _Connection:
             run_id, owner = args
             return self.runs[run_id].get("worker_id") == owner
         if sql.startswith("SELECT count(*) FROM runtime.runs"):
-            return sum(run["status"] in {"queued", "running", "waiting"} for run in self.runs.values())
+            return sum(
+                run["status"] in {"queued", "running", "waiting"} and (not args or run["workspace_id"] == args[0])
+                for run in self.runs.values()
+            )
         if "SELECT events.payload ->> 'python'" in sql:
             run_id, workspace, author = args
             run = self.runs.get(run_id)
@@ -283,7 +286,7 @@ def test_workflow_source_is_streamed_only_to_the_run_author(monkeypatch):
     teammate = _token(key, workspace)
     monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
     monkeypatch.setattr(runs, "get_settings", lambda: SimpleNamespace(
-        runtime_token_public_key=public_key, nvidia_model="test-model", max_active_runs=8,
+        runtime_token_public_key=public_key, nvidia_model="test-model", max_active_runs=8, max_active_runs_per_workspace=2,
     ))
     monkeypatch.setattr("app.main.close_pool", _no_op)
     monkeypatch.setattr("app.main.recover_interrupted_runs", _no_op)
@@ -346,6 +349,7 @@ def test_persisted_run_stream_and_resume(monkeypatch) -> None:
             runtime_token_public_key=_b64(public_key),
             nvidia_model="test-model",
             max_active_runs=8,
+            max_active_runs_per_workspace=2,
         ),
     )
 
@@ -646,6 +650,7 @@ def test_governed_agent_pauses_before_refund_and_resumes_after_decision(
             runtime_token_public_key=_b64(public_key),
             nvidia_model="test-model",
             max_active_runs=8,
+            max_active_runs_per_workspace=2,
         ),
     )
     calls = iter(

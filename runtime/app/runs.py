@@ -157,7 +157,9 @@ async def _emit(run_id: str, event_type: str, payload: dict, *, owner: UUID | No
             return await _insert_event(conn, run_id, event_type, payload)
 
 
-async def _reserve_admission(conn: Any, workspace_id: str, limit: int, capacity: int) -> None:
+async def _reserve_admission(
+    conn: Any, workspace_id: str, limit: int, capacity: int, workspace_capacity: int,
+) -> None:
     today = await conn.fetchrow(
         """SELECT utc_now::date AS day,
                   ceil(extract(epoch FROM utc_now::date + interval '1 day' - utc_now))::integer
@@ -180,7 +182,12 @@ async def _reserve_admission(conn: Any, workspace_id: str, limit: int, capacity:
     active = await conn.fetchval(
         "SELECT count(*) FROM runtime.runs WHERE status IN ('queued', 'running', 'waiting')"
     )
-    if active >= capacity:
+    workspace_active = await conn.fetchval(
+        """SELECT count(*) FROM runtime.runs WHERE status IN ('queued', 'running', 'waiting')
+           AND workspace_id = $1::uuid""",
+        workspace_id,
+    )
+    if active >= capacity or workspace_active >= min(workspace_capacity, capacity):
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             {"code": "run_capacity", "message": "Runtime is at capacity. Try again shortly."},
@@ -646,7 +653,9 @@ async def start_run(request: Request) -> dict:
                     validate_graph(body.graph, body.agents)
                 except ValueError as exc:
                     raise HTTPException(422, str(exc)) from exc
-            await _reserve_admission(conn, claims["ws"], daily_limit, settings.max_active_runs)
+            await _reserve_admission(
+                conn, claims["ws"], daily_limit, settings.max_active_runs, settings.max_active_runs_per_workspace,
+            )
             await conn.execute(
                 f"""INSERT INTO runtime.runs
                        (id, workspace_id, user_id, demo, status, model, worker_id, lease_until)

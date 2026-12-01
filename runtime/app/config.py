@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     fallback_model: str | None = None
     model_request_budget_seconds: float = Field(default=60, gt=0, le=600)
     max_active_runs: int = Field(default=8, ge=1, le=100)
+    max_active_runs_per_workspace: int = Field(default=2, ge=1)
 
     redis_url: str | None = None
     allowed_origin: str = "http://localhost:3000"

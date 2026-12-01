@@ -67,6 +67,7 @@ def test_restart_recovers_workflow_approvals(monkeypatch, kind, case):
         monkeypatch.setattr(main, "close_pool", _no_op)
         monkeypatch.setattr(runs, "get_settings", lambda: SimpleNamespace(
             runtime_token_public_key=_b64(public), nvidia_model="fixture", max_active_runs=8,
+            max_active_runs_per_workspace=2,
         ))
         monkeypatch.setattr(governed_agent, "_request_completion", model)
         action = (

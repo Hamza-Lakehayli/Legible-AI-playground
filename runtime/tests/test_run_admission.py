@@ -13,7 +13,7 @@ from app.main import app
 from tests.test_runs import _async_value
 
 
-@pytest.mark.parametrize("case", ["quota", "capacity", "rollback", "request-id"])
+@pytest.mark.parametrize("case", ["quota", "capacity", "rollback", "request-id", "workspace"])
 def test_run_admission_transactions(monkeypatch, case):
     url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
     if not url:
@@ -42,7 +42,7 @@ def test_run_admission_transactions(monkeypatch, case):
         monkeypatch.setattr(runs, "_run_worker", worker)
         monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
         monkeypatch.setattr(runs, "get_settings", lambda: SimpleNamespace(
-            nvidia_model="fixture", max_active_runs=cap,
+            nvidia_model="fixture", max_active_runs=cap, max_active_runs_per_workspace=2,
         ))
         try:
             async with httpx.AsyncClient(
@@ -97,6 +97,18 @@ def test_run_admission_transactions(monkeypatch, case):
                     assert await counts() == (2, 2)
                     return
 
+                if case == "workspace":
+                    ws = workspaces[0]
+                    responses = await asyncio.gather(*(start(ws, request_id=str(uuid4())) for _ in range(4)))
+                    admitted = [r.json()["run_id"] for r in responses if r.status_code == 201]
+                    assert sorted(r.status_code for r in responses) == [201, 201, 503, 503]
+                    await pool.execute("UPDATE runtime.runs SET status = 'waiting' WHERE id = ANY($1::text[])", admitted)
+                    assert (await start(ws)).status_code == 503
+                    assert (await start(workspaces[1])).status_code == 201
+                    await pool.execute("UPDATE runtime.runs SET status = 'completed' WHERE id = $1", admitted[0])
+                    assert (await start(ws)).status_code == 201
+                    assert await counts() == (4, 4)
+                    return
                 requests = [workspaces[0]] * 6 if case == "quota" else workspaces
                 responses = await asyncio.gather(*(start(ws) for ws in requests))
                 accepted = [response for response in responses if response.status_code == 201]
