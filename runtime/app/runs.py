@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import time
 from collections.abc import AsyncIterator
 from functools import partial
@@ -102,7 +103,26 @@ async def _read_bounded_json(request: Request, limit: int) -> Any:
         if len(raw) + len(chunk) > limit:
             raise HTTPException(413, "request body too large")
         raw.extend(chunk)
-    return json.loads(raw.decode("utf-8"), parse_float=_finite_float, parse_constant=_finite_float)
+    # PostgreSQL text and JSONB reject escaped NULs and unpaired surrogates.
+    return json.loads(raw.decode("utf-8"), parse_float=_finite_float, parse_constant=_finite_float,
+                      object_pairs_hook=_json_object)
+
+
+_INVALID_JSON_TEXT = re.compile(r"[\x00\ud800-\udfff]")
+
+
+def _json_object(pairs: list[tuple[str, Any]]) -> dict:
+    def check(value: Any) -> None:
+        if isinstance(value, str) and _INVALID_JSON_TEXT.search(value):
+            raise ValueError("Invalid character in JSON string")
+        if isinstance(value, list):
+            for item in value:
+                check(item)
+
+    for key, value in pairs:
+        check(key)
+        check(value)
+    return dict(pairs)
 
 
 async def _require_pool() -> Pool:

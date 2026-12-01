@@ -75,11 +75,6 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
   const [connection, setConnection] = useState<ConnectionState>("idle");
   const startingRef = useRef(false);
   const controllerRef = useRef<AbortController | null>(null);
-  const bodyRef = useRef(buildBody);
-
-  useEffect(() => {
-    bodyRef.current = buildBody;
-  });
 
   const runActive = runState === "queued" || runState === "running" || runState === "waiting";
 
@@ -294,7 +289,7 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
     setUnavailableRun(null);
     let requestId: string | undefined;
     try {
-      const body = structuredClone(bodyRef.current(input));
+      const body = structuredClone(buildBody(input));
       if (!await retryConnection(controller.signal)) return;
       const auth = await client.issueToken();
       if (controller.signal.aborted) return;
@@ -325,7 +320,7 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
         }
       }
     }
-  }, [client, promote, reconcile, retryConnection]);
+  }, [buildBody, client, promote, reconcile, retryConnection]);
 
   const decideApproval = useCallback(async (decision: "approved" | "edited" | "rejected") => {
     const signal = controllerRef.current?.signal;

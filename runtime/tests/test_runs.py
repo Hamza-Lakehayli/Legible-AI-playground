@@ -44,6 +44,8 @@ def test_reject_malformed_signed_run_limits(limits):
     ("/runs", [b"{}"], "524289", 413),
     ("/runs", [b" " * 262144, b" " * 262145], "2", 413),
     ("/runs", [b"\xff"], None, 422),
+    ("/runs", [br'{"input":"\ud800"}'], None, 422),
+    ("/runs", [br'{"input":"\u0000"}'], None, 422),
     ("/runs", [b"[" * 2000 + b"]" * 2000], None, 422),
     ("/approvals/fixture", [b" " * 8193], None, 413),
     ("/approvals/fixture", [b'{"decision":'], None, 422),

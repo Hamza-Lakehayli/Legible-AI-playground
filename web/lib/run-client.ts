@@ -32,6 +32,15 @@ export class RunCreationUncertain extends Error {
   }
 }
 
+function withAbort<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    void pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
 /** Connectivity retries never create runs. Tokens live in memory, not storage. */
 export function createRunClient(request: typeof fetch = fetch) {
   let cached: RuntimeToken | null = null;
@@ -69,7 +78,8 @@ export function createRunClient(request: typeof fetch = fetch) {
       if (!token || cached === token) cached = null;
     },
     async findCreatedRun(requestId: string, signal: AbortSignal): Promise<string | null> {
-      const auth = await this.issueToken();
+      signal.throwIfAborted();
+      const auth = await withAbort(this.issueToken(), signal);
       signal.throwIfAborted();
       const response = await request(`${auth.runtimeUrl.replace(/\/$/, "")}/run-requests/${encodeURIComponent(requestId)}`, {
         headers: { Authorization: `Bearer ${auth.token}` }, signal, cache: "no-store",
