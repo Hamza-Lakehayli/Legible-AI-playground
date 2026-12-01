@@ -408,6 +408,7 @@ async def _agent_loop(
     pause: AgentPause | None = None,
     resume: tuple[AgentContinuation, dict] | None = None,
     approval_writes: ApprovalWrites | None = None,
+    account_model_wait: Callable[[float], None] | None = None,
 ) -> dict:
     """The governed tool-calling loop.
 
@@ -448,6 +449,7 @@ async def _agent_loop(
             })
             resume = None
         else:
+            model_started = time.monotonic()
             if tool_schemas is None and model is None:
                 result = await _request_completion(messages)
             else:
@@ -457,6 +459,10 @@ async def _agent_loop(
                     tool_schemas=tool_schemas or [],
                     model=model,
                 )
+            model_elapsed = time.monotonic() - model_started
+            start_time += model_elapsed
+            if account_model_wait:
+                account_model_wait(model_elapsed)
             if result.get("_trace"):
                 await emit(run_id, "model.completed", _attributed(result["_trace"], node))
             message = result["choices"][0].get("message") or {}

@@ -121,6 +121,49 @@ def test_reasoning_only_reply_uses_fallback(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("action", ["keep", "cancel", "pending"])
+def test_slow_completion_prompt_controls_the_same_request(monkeypatch, action):
+    calls = []
+    operations = []
+    cancelled = []
+
+    async def handler(request):
+        calls.append(request)
+        try:
+            await asyncio.sleep(0.15)
+            return httpx.Response(200, json=_COMPLETION)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    async def control(request_id, operation):
+        operations.append((request_id, operation))
+        return action
+
+    setup_client(monkeypatch, handler, model_request_budget_seconds=0.09)
+    monkeypatch.setattr(models, "SLOW_RESPONSE_SECONDS", 0.02)
+    monkeypatch.setattr(models, "WAIT_EXTENSION_SECONDS", 0.3)
+
+    async def run_controlled():
+        token = models.model_wait_control.set(control)
+        try:
+            return await models.request_completion({"model": "primary", "messages": []})
+        finally:
+            models.model_wait_control.reset(token)
+
+    if action == "keep":
+        assert asyncio.run(run_controlled())["choices"] == _COMPLETION["choices"]
+        assert not cancelled
+    else:
+        error = models.ModelRequestCancelled if action == "cancel" else models.ModelRequestError
+        with pytest.raises(error):
+            asyncio.run(run_controlled())
+        assert cancelled == [True]
+    assert len(calls) == 1
+    assert operations[0][1] == "prompt"
+    assert len({identifier for identifier, _ in operations}) == 1
+
+
 def test_external_cancellation_is_not_retried(monkeypatch):
     async def handler(request):
         raise asyncio.CancelledError

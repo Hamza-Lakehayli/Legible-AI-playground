@@ -13,6 +13,7 @@ from typing import Any, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
+from .model_requests import ModelRequestCancelled
 
 from .demos.governed_agent import (
     _TOOLS,
@@ -382,6 +383,10 @@ async def execute_workflow(
     current: GraphNode | None = start
     started = time.monotonic() - (saved.elapsed if saved else 0)
 
+    def account_model_wait(elapsed: float) -> None:
+        nonlocal started
+        started += elapsed
+
     async def approve_locally(*args, **kwargs):
         nonlocal started
         waiting_since = time.monotonic()
@@ -465,6 +470,7 @@ async def execute_workflow(
                     local_approval=approval_adapter,
                     pause=save_pause if pause else None,
                     resume=(continuing.agent, resumed_result) if continuing else None,
+                    account_model_wait=account_model_wait,
                 )
                 tokens_in += result["tokens_in"]
                 tokens_out += result["tokens_out"]
@@ -472,9 +478,11 @@ async def execute_workflow(
 
             elif node.type == "llm":
                 prompt = _render_template(str(node.config.get("prompt") or ""), state)
+                model_started = time.monotonic()
                 result = await _request_completion(
                     [{"role": "user", "content": prompt}], tools=False
                 )
+                account_model_wait(time.monotonic() - model_started)
                 if result.get("_trace"):
                     await emit(run_id, "model.completed", {**result["_trace"], "node": ref})
                 message = result["choices"][0].get("message") or {}
@@ -536,6 +544,10 @@ async def execute_workflow(
         )
     except _WorkflowPaused:
         return
+    except ModelRequestCancelled:
+        await _finish(run_id, "cancelled", {
+            "message": "The run was cancelled while waiting for the model.",
+        }, emit, set_status, finish)
     except ToolRejected as exc:
         final_status = "failed" if exc.decision == "rejected" else "expired"
         await _finish(

@@ -77,6 +77,33 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
   const controllerRef = useRef<AbortController | null>(null);
 
   const runActive = runState === "queued" || runState === "running" || runState === "waiting";
+  const wait = runActive ? events.findLast(({ type }) =>
+    type === "model.waiting" || type === "model.wait_decision" || type === "model.wait_closed"
+  )?.payload : undefined;
+  const modelWait = typeof wait?.request_id === "string" &&
+    (wait.action === "pending" || wait.action === "keep" || wait.action === "cancel")
+    ? { id: wait.request_id, action: wait.action }
+    : null;
+
+  async function decideModelWait(action: "keep" | "cancel") {
+    const signal = controllerRef.current?.signal;
+    if (!runId || !modelWait || !signal || signal.aborted) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const { token, runtimeUrl } = await client.issueToken();
+      signal.throwIfAborted();
+      const route = `/runs/${encodeURIComponent(runId)}/model-waits/${encodeURIComponent(modelWait.id)}/${action}`;
+      const response = await fetch(`${runtimeUrl.replace(/\/$/, "")}${route}`, {
+        method: "POST", headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+      });
+      if (!response.ok && response.status !== 409) throw new Error(await responseError(response));
+    } catch (reason) {
+      if (!signal.aborted) setError(reason instanceof Error ? reason.message : "Could not submit the wait decision.");
+    } finally {
+      if (!signal.aborted) setBusy(false);
+    }
+  }
 
   const watch = useCallback((id: string, signal: AbortSignal, requestId?: string) => {
     let sawSource = false;
@@ -356,7 +383,7 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
 
   return {
     events, runId, runState, approval, editedArguments, setEditedArguments, busy, error, connection,
-    retryConnection, runActive, creationPending, start, decideApproval,
+    retryConnection, runActive, creationPending, start, decideApproval, modelWait, decideModelWait,
     canDismissSavedRun: unavailableRun !== null || unavailableCreation !== null, dismissSavedRun,
   };
 }

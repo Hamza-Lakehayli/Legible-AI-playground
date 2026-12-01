@@ -895,7 +895,10 @@ function FlowAppInner() {
                 document.getElementById(`workflow-tab-${next}`)?.focus();
               }}
             >
-              {tab === "canvas" ? session.approval ? "Canvas · approval needed" : "Canvas" : "Code"}
+              {tab === "canvas"
+                ? session.approval ? "Canvas · approval needed"
+                  : session.modelWait?.action === "pending" ? "Canvas · model waiting" : "Canvas"
+                : "Code"}
             </button>
           ))}
         </div>

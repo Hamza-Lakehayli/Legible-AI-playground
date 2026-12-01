@@ -40,6 +40,7 @@ from .demos.governed_agent import (
     execute_governed_agent,
 )
 from .workflow_checkpoints import claim_resume, save_checkpoint
+from .model_requests import ModelRequestCancelled, model_wait_control
 
 router = APIRouter()
 _tasks: set[asyncio.Task[None]] = set()
@@ -376,9 +377,11 @@ async def _renew_lease(run_id: str, owner: UUID) -> None:
 
 async def _with_lease(worker, run_id: str, body, owner: UUID) -> None:
     heartbeat = asyncio.create_task(_renew_lease(run_id, owner))
+    token = model_wait_control.set(partial(_control_model_wait, run_id, owner))
     try:
         await worker(run_id, body, owner=owner)
     finally:
+        model_wait_control.reset(token)
         heartbeat.cancel()
         result, = await asyncio.gather(heartbeat, return_exceptions=True)
         if isinstance(result, Exception):
@@ -387,6 +390,54 @@ async def _with_lease(worker, run_id: str, body, owner: UUID) -> None:
 
 def _worker_callbacks(owner: UUID):
     return partial(_emit, owner=owner), partial(_set_status, owner=owner), partial(finish_run, owner=owner)
+
+
+async def _model_wait_state(conn, run_id: str, request_id: str) -> str | None:
+    return await conn.fetchval(
+        """SELECT payload->>'action' FROM runtime.run_events
+           WHERE run_id = $1 AND type IN ('model.waiting', 'model.wait_decision', 'model.wait_closed')
+             AND payload->>'request_id' = $2 ORDER BY seq DESC LIMIT 1""",
+        run_id, request_id,
+    )
+
+
+async def _control_model_wait(run_id: str, owner: UUID, request_id: str, operation: str) -> str | None:
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        if operation == "status":
+            return await _model_wait_state(conn, run_id, request_id)
+        async with conn.transaction():
+            await _lock_owned_run(conn, run_id, owner)
+            if operation == "prompt":
+                await _insert_event(conn, run_id, "model.waiting", {"request_id": request_id, "action": "pending"})
+                return "pending"
+            action = await _model_wait_state(conn, run_id, request_id)
+            if operation != "expire" or action != "keep":
+                await _insert_event(conn, run_id, "model.wait_closed", {"request_id": request_id, "action": "closed"})
+            return action
+
+
+@router.post("/runs/{run_id}/model-waits/{request_id}/{action}")
+async def decide_model_wait(run_id: str, request_id: UUID, action: Literal["keep", "cancel"], request: Request) -> dict:
+    claims = _claims_from_request(request)
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            run = await conn.fetchrow(
+                """SELECT status FROM runtime.runs WHERE id = $1
+                   AND workspace_id = $2::uuid AND user_id = $3::uuid FOR UPDATE""",
+                run_id, claims["ws"], claims["sub"],
+            )
+            if run is None:
+                raise HTTPException(404, "run not found")
+            current = await _model_wait_state(conn, run_id, request_id.hex)
+            if run["status"] != "running" or current not in {"pending", "keep", "cancel"}:
+                raise HTTPException(409, "The model is no longer waiting for a decision.")
+            if current != action:
+                if current == "cancel":
+                    raise HTTPException(409, "Cancellation is already in progress.")
+                await _insert_event(conn, run_id, "model.wait_decision", {"request_id": request_id.hex, "action": action})
+    return {"action": action}
 
 
 async def _create_approval_locked(conn: Any, run_id: str, workspace_id: str, payload: dict):
@@ -615,6 +666,8 @@ async def _run_worker(run_id: str, task_input: str, *, owner: UUID) -> None:
         )
     except asyncio.CancelledError:
         raise
+    except ModelRequestCancelled:
+        await finish(run_id, "cancelled", {"message": "The run was cancelled while waiting for the model."})
     except WorkerLeaseLost:
         return
     except TerminalWriteError:
@@ -661,6 +714,8 @@ async def _run_builder_worker(
             )
     except asyncio.CancelledError:
         raise
+    except ModelRequestCancelled:
+        await finish(run_id, "cancelled", {"message": "The run was cancelled while waiting for the model."})
     except WorkerLeaseLost:
         return
     except TerminalWriteError:
@@ -923,7 +978,7 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
                 if not await lease_alive():
                     return
                 cursor = row["seq"]
-                if row["type"] == "workflow.source" and str(run["user_id"]) != claims["sub"]:
+                if row["type"] in {"workflow.source", "model.waiting", "model.wait_decision", "model.wait_closed"} and str(run["user_id"]) != claims["sub"]:
                     continue
                 payload = row["payload"]
                 if isinstance(payload, str):

@@ -1,7 +1,10 @@
 """Bounded model I/O only. Tool execution and approval waits never retry here."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from langchain_core.runnables import RunnableLambda
@@ -17,7 +20,18 @@ class ModelRequestError(RuntimeError):
         self.attempts = attempts
 
 
-async def _request_with_budget(body: dict[str, Any]) -> dict:
+class ModelRequestCancelled(RuntimeError):
+    """The run author cancelled a slow completion."""
+
+
+SLOW_RESPONSE_SECONDS = 60
+WAIT_EXTENSION_SECONDS = 300
+model_wait_control: ContextVar[Callable[[str, str], Awaitable[str | None]] | None] = ContextVar(
+    "model_wait_control", default=None,
+)
+
+
+async def _request_with_budget(body: dict[str, Any], *, extension: float = 0) -> dict:
     settings = get_settings()
     if not settings.nvidia_api_key:
         raise ModelRequestError("NVIDIA_API_KEY is not configured", [])
@@ -28,11 +42,11 @@ async def _request_with_budget(body: dict[str, Any]) -> dict:
         models.append(settings.fallback_model)
     attempts: list[dict] = []
     budget = settings.model_request_budget_seconds
-    deadline = asyncio.get_running_loop().time() + budget
+    deadline = asyncio.get_running_loop().time() + budget + extension
     try:
         # HTTPX timeouts bound individual I/O operations. asyncio.timeout also
         # bounds their combined wall time, including both model attempts.
-        async with asyncio.timeout(budget):
+        async with asyncio.timeout_at(deadline):
             async with httpx.AsyncClient() as client:
                 for index, model in enumerate(models):
                     remaining = deadline - asyncio.get_running_loop().time()
@@ -99,4 +113,56 @@ _model_request = RunnableLambda(_request_with_budget, name="nvidia_chat_completi
 
 
 async def request_completion(body: dict[str, Any]) -> dict:
-    return await _model_request.ainvoke(body)
+    control = model_wait_control.get()
+    if control is None:
+        return await _model_request.ainvoke(body)
+    return await _supervise_completion(body, control)
+
+
+async def _supervise_completion(body: dict, control: Callable[[str, str], Awaitable[str | None]]) -> dict:
+    loop = asyncio.get_running_loop()
+    budget = get_settings().model_request_budget_seconds
+    started = loop.time()
+    deadline = started + budget
+    request_id = uuid4().hex
+    task = asyncio.create_task(_model_request.ainvoke(body, extension=WAIT_EXTENSION_SECONDS))
+    prompted = False
+    extended = False
+    try:
+        done, _ = await asyncio.wait({task}, timeout=min(SLOW_RESPONSE_SECONDS, budget))
+        if done:
+            return task.result()
+        if loop.time() < deadline:
+            await control(request_id, "prompt")
+            prompted = True
+        while prompted:
+            done, _ = await asyncio.wait({task}, timeout=max(0, min(1, deadline - loop.time())))
+            action = await control(request_id, "close" if done else "status")
+            if done:
+                prompted = False
+            if action == "cancel":
+                raise ModelRequestCancelled
+            if action == "keep" and not extended:
+                deadline += WAIT_EXTENSION_SECONDS
+                extended = True
+            if done:
+                return task.result()
+            if loop.time() >= deadline:
+                # Serialize the deadline transition with the author's action.
+                action = await control(request_id, "close" if extended else "expire")
+                if action == "keep" and not extended:
+                    deadline += WAIT_EXTENSION_SECONDS
+                    extended = True
+                    continue
+                prompted = False
+                if action == "cancel":
+                    raise ModelRequestCancelled
+                break
+        limit = budget + (WAIT_EXTENSION_SECONDS if extended else 0)
+        raise ModelRequestError(f"The model did not respond within {limit:g} seconds.", [])
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if prompted:
+            await control(request_id, "close")
