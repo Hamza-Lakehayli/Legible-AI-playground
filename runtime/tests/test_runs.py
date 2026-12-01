@@ -39,6 +39,29 @@ def test_reject_malformed_signed_run_limits(limits):
     assert error.value.status_code == 403
 
 
+@pytest.mark.parametrize(("path", "chunks", "declared", "expected"), [
+    ("/runs", [b'{"input":', b'"fixture"}'], None, 201),
+    ("/runs", [b"{}"], "524289", 413),
+    ("/runs", [b" " * 262144, b" " * 262145], "2", 413),
+    ("/runs", [b"\xff"], None, 422),
+    ("/runs", [b"[" * 2000 + b"]" * 2000], None, 422),
+    ("/approvals/fixture", [b" " * 8193], None, 413),
+    ("/approvals/fixture", [b'{"decision":'], None, 422),
+])
+def test_runtime_bounds_json_before_reservation(monkeypatch, path, chunks, declared, expected):
+    pool = _Pool()
+    scope = {"ws": str(uuid4()), "sub": str(uuid4()), "demo": "governed-agent"}
+    monkeypatch.setattr(runs, "_claims_from_request", lambda *args, **kwargs: scope)
+    monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
+    monkeypatch.setattr(runs, "_schedule_worker", lambda *args: None)
+    headers = {"Content-Type": "application/json"}
+    if declared:
+        headers["Content-Length"] = declared
+    response = TestClient(app).post(path, content=iter(chunks), headers=headers)
+    assert response.status_code == expected
+    assert len(pool.connection.runs) == len(pool.connection.usage) == (1 if expected == 201 else 0)
+
+
 class _Acquire:
     def __init__(self, pool):
         self.pool = pool

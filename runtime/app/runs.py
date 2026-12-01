@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import time
 from collections.abc import AsyncIterator
 from functools import partial
@@ -61,6 +62,45 @@ class ApprovalBody(BaseModel):
 
     decision: Literal["approved", "edited", "rejected"]
     arguments: dict[str, Any] | None = None
+
+
+def _body_schema(model: type[BaseModel]) -> dict:
+    schema = model.model_json_schema()
+    definitions = schema.pop("$defs", {})
+
+    def inline(value):
+        if isinstance(value, dict):
+            if "$ref" in value:
+                return inline(definitions[value["$ref"].removeprefix("#/$defs/")])
+            return {key: inline(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [inline(item) for item in value]
+        return value
+
+    return {"requestBody": {"required": True, "content": {"application/json": {"schema": inline(schema)}}}}
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Expected a finite JSON number")
+    return number
+
+
+async def _read_bounded_json(request: Request, limit: int) -> Any:
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > limit:
+                raise HTTPException(413, "request body too large")
+        except ValueError:
+            pass
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > limit:
+            raise HTTPException(413, "request body too large")
+        raw.extend(chunk)
+    return json.loads(raw.decode("utf-8"), parse_float=_finite_float, parse_constant=_finite_float)
 
 
 async def _require_pool() -> Pool:
@@ -613,13 +653,13 @@ async def _run_builder_worker(
             logger.exception("Could not persist failure for run: %s", run_id)
 
 
-@router.post("/runs", status_code=status.HTTP_201_CREATED)
+@router.post("/runs", status_code=status.HTTP_201_CREATED, openapi_extra=_body_schema(StartRunBody))
 async def start_run(request: Request) -> dict:
     claims = _claims_from_request(request, expected_demo="governed-agent")
     daily_limit = _runs_per_day(claims)
     try:
-        body = StartRunBody.model_validate(await request.json())
-    except (ValueError, ValidationError) as exc:
+        body = StartRunBody.model_validate(await _read_bounded_json(request, 512 * 1024))
+    except (ValueError, RecursionError) as exc:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             "input must be a JSON object with a non-empty input (maximum 5000 characters)",
@@ -883,9 +923,18 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
         raise
 
 
-@router.post("/approvals/{approval_id}")
-async def resolve_approval(approval_id: str, request: Request, body: ApprovalBody) -> dict:
+@router.post("/approvals/{approval_id}", openapi_extra=_body_schema(ApprovalBody))
+async def resolve_approval(approval_id: str, request: Request) -> dict:
     claims = _claims_from_request(request, expected_demo="governed-agent")
+    try:
+        body = ApprovalBody.model_validate(await _read_bounded_json(request, 8 * 1024))
+    except ValidationError as exc:
+        raise HTTPException(422, [
+            {**error, "loc": ["body", *error["loc"]]}
+            for error in exc.errors(include_context=False, include_url=False)
+        ]) from exc
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(422, "invalid approval JSON") from exc
     if body.decision not in {"approved", "edited", "rejected"}:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid decision")
     if body.decision == "edited" and body.arguments is None:
