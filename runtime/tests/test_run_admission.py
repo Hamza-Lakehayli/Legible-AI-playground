@@ -13,7 +13,7 @@ from app.main import app
 from tests.test_runs import _async_value
 
 
-@pytest.mark.parametrize("case", ["quota", "capacity", "rollback"])
+@pytest.mark.parametrize("case", ["quota", "capacity", "rollback", "request-id"])
 def test_run_admission_transactions(monkeypatch, case):
     url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
     if not url:
@@ -34,7 +34,7 @@ def test_run_admission_transactions(monkeypatch, case):
 
         def claims(request, expected_demo=None):
             return {
-                "ws": request.headers["fixture-workspace"], "sub": str(user),
+                "ws": request.headers["fixture-workspace"], "sub": request.headers.get("fixture-user", str(user)),
                 "demo": "governed-agent", "limits": {"runs_per_day": limit},
             }
 
@@ -49,9 +49,9 @@ def test_run_admission_transactions(monkeypatch, case):
                 transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
                 base_url="http://runtime",
             ) as client:
-                async def start(workspace):
-                    return await client.post("/runs", json={"input": "fixture"},
-                                             headers={"fixture-workspace": str(workspace)})
+                async def start(workspace, *, actor=user, **fields):
+                    return await client.post("/runs", json={"input": "fixture", **fields},
+                                             headers={"fixture-workspace": str(workspace), "fixture-user": str(actor)})
 
                 async def counts():
                     return (
@@ -64,9 +64,24 @@ def test_run_admission_transactions(monkeypatch, case):
                         raise RuntimeError("fixture event insert failure")
 
                     monkeypatch.setattr(runs, "_insert_event", fail)
-                    assert (await start(workspaces[0])).status_code == 500
+                    assert (await start(workspaces[0], request_id=str(uuid4()))).status_code == 500
                     assert await counts() == (0, 0)
                     assert not dispatched
+                    return
+
+                if case == "request-id":
+                    request_id = str(uuid4())
+                    workspace = workspaces[0]
+                    first, second = await asyncio.gather(*(start(workspace, request_id=request_id) for _ in range(2)))
+                    assert first.status_code == second.status_code == 201
+                    assert first.json() == second.json()
+                    assert await counts() == (1, 1)
+                    assert dispatched == [first.json()["run_id"]]
+                    conflict = await start(workspace, request_id=request_id, input="another request")
+                    assert conflict.status_code == 409 and await counts() == (1, 1)
+                    other = await start(workspace, request_id=request_id, actor=uuid4())
+                    assert other.status_code == 201 and other.json()["run_id"] != first.json()["run_id"]
+                    assert await counts() == (2, 2)
                     return
 
                 requests = [workspaces[0]] * 6 if case == "quota" else workspaces

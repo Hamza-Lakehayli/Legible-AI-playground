@@ -1,6 +1,7 @@
 """Persisted run lifecycle and resumable event streams."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -45,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 class StartRunBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    request_id: UUID | None = None
 
     input: str = Field(min_length=1, max_length=5000)
     kind: Literal["agent", "workflow"] = "agent"
@@ -156,7 +158,6 @@ async def _emit(run_id: str, event_type: str, payload: dict, *, owner: UUID | No
 
 
 async def _reserve_admission(conn: Any, workspace_id: str, limit: int, capacity: int) -> None:
-    await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", _ADMISSION_LOCK)
     today = await conn.fetchrow(
         """SELECT utc_now::date AS day,
                   ceil(extract(epoch FROM utc_now::date + interval '1 day' - utc_now))::integer
@@ -616,27 +617,35 @@ async def start_run(request: Request) -> dict:
             "input must be a JSON object with a non-empty input (maximum 5000 characters)",
         ) from exc
 
-    if body.kind == "workflow":
-        if body.graph is None:
-            raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_CONTENT,
-                "a workflow run needs a graph",
-            )
-        try:
-            validate_graph(body.graph, body.agents)
-        except ValueError as exc:
-            raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_CONTENT,
-                str(exc),
-            ) from exc
-
     pool = await _require_pool()
     run_id = f"run_{uuid4().hex}"
     owner = uuid4()
     settings = get_settings()
+    digest = None
+    if body.request_id is not None:
+        payload = body.model_dump(mode="json", exclude={"request_id"})
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", _ADMISSION_LOCK)
+            if body.request_id is not None:
+                existing = await conn.fetchrow(
+                    """SELECT id, status, request_digest FROM runtime.runs
+                       WHERE workspace_id = $1::uuid AND user_id = $2::uuid AND request_id = $3""",
+                    claims["ws"], claims["sub"], body.request_id,
+                )
+                if existing:
+                    if existing["request_digest"] != digest:
+                        raise HTTPException(409, "Request ID already belongs to a different run request")
+                    return {"run_id": existing["id"], "status": existing["status"]}
+            if body.kind == "workflow":
+                if body.graph is None:
+                    raise HTTPException(422, "a workflow run needs a graph")
+                try:
+                    validate_graph(body.graph, body.agents)
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc)) from exc
             await _reserve_admission(conn, claims["ws"], daily_limit, settings.max_active_runs)
             await conn.execute(
                 f"""INSERT INTO runtime.runs
@@ -644,6 +653,11 @@ async def start_run(request: Request) -> dict:
                    VALUES ($1, $2::uuid, $3::uuid, $4, 'queued', $5, $6, {_LEASE_EXPIRY_SQL})""",
                 run_id, claims["ws"], claims["sub"], claims["demo"], settings.nvidia_model, owner,
             )
+            if body.request_id is not None:
+                await conn.execute(
+                    "UPDATE runtime.runs SET request_id = $2, request_digest = $3 WHERE id = $1",
+                    run_id, body.request_id, digest,
+                )
             await _insert_event(conn, run_id, "run.started", {
                 "demo": claims["demo"],
                 "model": settings.nvidia_model,
