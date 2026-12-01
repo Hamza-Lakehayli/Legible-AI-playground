@@ -38,6 +38,7 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
   const [approval, setApproval] = useState<Approval | null>(null);
   const [editedArguments, setEditedArguments] = useState("");
   const [busy, setBusy] = useState(false);
+  const [creationPending, setCreationPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [unavailableRun, setUnavailableRun] = useState<string | null>(null);
   const [client] = useState(() => createRunClient());
@@ -178,6 +179,7 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
     const controller = new AbortController();
     controllerRef.current = controller;
     setBusy(true);
+    setCreationPending(true);
     setError(null);
     setEvents([]);
     setApproval(null);
@@ -186,10 +188,11 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
     setRunState(null);
     setUnavailableRun(null);
     try {
+      const body = structuredClone(bodyRef.current(input));
       if (!await retryConnection(controller.signal)) return;
       const auth = await client.issueToken();
       if (controller.signal.aborted) return;
-      const id = await client.createRun(auth, bodyRef.current(input));
+      const id = await client.createRun(auth, body);
       if (controller.signal.aborted) return;
       sessionStorage.setItem(ACTIVE_RUN, JSON.stringify({ runId: id }));
       setRunId(id);
@@ -206,7 +209,10 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
     } finally {
       if (controllerRef.current === controller) {
         startingRef.current = false;
-        if (!controller.signal.aborted) setBusy(false);
+        if (!controller.signal.aborted) {
+          setBusy(false);
+          setCreationPending(false);
+        }
       }
     }
   }, [client, retryConnection, watch]);
@@ -245,6 +251,6 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
 
   return {
     events, runId, runState, approval, editedArguments, setEditedArguments, busy, error, connection,
-    retryConnection, runActive, start, decideApproval, canDismissSavedRun: unavailableRun !== null, dismissSavedRun,
+    retryConnection, runActive, creationPending, start, decideApproval, canDismissSavedRun: unavailableRun !== null, dismissSavedRun,
   };
 }

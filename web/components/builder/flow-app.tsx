@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -604,6 +605,8 @@ function FlowAppInner() {
     graph: toRuntimeGraph(graph),
     agents: collectAgents(graph),
   }));
+  const workflowLocked = session.creationPending || session.runActive;
+  const applyImportRef = useRef<(text: string) => void>(() => {});
 
   function resetCanvasForWorkflow(next: WorkflowSpec) {
     resetGraph(next);
@@ -618,7 +621,7 @@ function FlowAppInner() {
 
   function transitionToWorkflow(next: WorkflowSpec): boolean {
     if (next.id === graph.id) return true;
-    if (session.runActive) {
+    if (workflowLocked) {
       setNotice("Finish or resolve the active run before switching workflows.");
       return false;
     }
@@ -693,7 +696,10 @@ function FlowAppInner() {
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
-    const text = await file.text();
+    applyImportRef.current(await file.text());
+  }
+
+  function importWorkflow(text: string) {
     const result = importBundle(text, {
       graphs: [...loadSavedGraphs().filter((item) => item.id !== graph.id), graph],
     });
@@ -707,7 +713,7 @@ function FlowAppInner() {
     const selected = incoming.id === graph.id
       ? graph
       : result.graphs.find((item) => item.id === incoming.id) ?? incoming;
-    if (selected.id !== graph.id && session.runActive) {
+    if (selected.id !== graph.id && workflowLocked) {
       setNotice("Finish or resolve the active run before importing a different workflow.");
       return;
     }
@@ -728,6 +734,10 @@ function FlowAppInner() {
       }.`,
     );
   }
+
+  useLayoutEffect(() => {
+    applyImportRef.current = importWorkflow;
+  });
 
   function openPalette(event: ReactMouseEvent<HTMLButtonElement>) {
     const opener = event.currentTarget;
@@ -787,7 +797,7 @@ function FlowAppInner() {
         <WorkflowSwitcher
           current={graph}
           savedWorkflows={savedWorkflows}
-          disabled={session.runActive}
+          disabled={workflowLocked}
           onSelect={onSelectWorkflow}
           onCreateFromTemplate={() => createWorkflow("refund")}
           onRename={onRenameWorkflow}
@@ -811,7 +821,7 @@ function FlowAppInner() {
             variant="secondary"
             size="sm"
             className="min-h-11 shrink-0 px-2.5 sm:px-3"
-            disabled={session.runActive}
+            disabled={workflowLocked}
             onClick={() => createWorkflow("blank")}
             aria-label="New workflow"
             title="New workflow"

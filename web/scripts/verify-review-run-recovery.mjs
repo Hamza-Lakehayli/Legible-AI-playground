@@ -19,7 +19,13 @@ async function verifyReviewRunRecovery(current) {
   let tokenRequests = 0;
   let starts = 0;
   let finishSavedRun = false;
-  await page.route(`${baseUrl}/healthz`, (route) => route.fulfill({ json: { ok: true } }));
+  let releaseHealth;
+  const healthGate = new Promise((resolve) => { releaseHealth = resolve; });
+  await page.route(`${baseUrl}/healthz`, async (route) => {
+    await healthGate;
+    return route.fulfill({ json: { ok: true } });
+  });
+  let submitted;
   await page.route(`${baseUrl}/api/playground/token`, (route) => {
     tokenRequests++;
     return tokenRequests === 1
@@ -29,6 +35,7 @@ async function verifyReviewRunRecovery(current) {
   await page.route(`${baseUrl}/runs`, (route) => {
     if (route.request().method() !== "POST") throw new Error("Unexpected run creation method");
     starts++;
+    submitted = route.request().postDataJSON();
     return route.fulfill({ status: 201, json: { run_id: "new-run" } });
   });
   await page.route(/\/runs\/[^/]+\/events$/, (route) => {
@@ -76,8 +83,20 @@ async function verifyReviewRunRecovery(current) {
   await page.reload();
   await page.getByText(/An invalid saved run was removed/).waitFor();
   await page.waitForFunction((key) => sessionStorage.getItem(key) === null, active);
+  const originalName = await page.getByRole("button", { name: /^Current workflow:/ }).getAttribute("aria-label");
+  await page.getByLabel("Run input", { exact: true }).fill("Original request");
   await readyToRun.click();
+  await page.getByText("Checking connection…").waitFor();
+  if (await page.getByRole("button", { name: "New workflow", exact: true }).isEnabled() ||
+      await page.getByRole("button", { name: /^Current workflow:/ }).isEnabled()) {
+    throw new Error("Workflow switching was available during creation");
+  }
+  releaseHealth();
   await page.getByText("Completed", { exact: true }).waitFor();
   if (starts !== 1) throw new Error(`Expected one creation POST; got ${starts}`);
+  if (submitted?.input !== "Original request" || `Current workflow: ${submitted.graph.name}` !== originalName ||
+      !submitted.graph.nodes.some((node) => node.id === "node_agent")) {
+    throw new Error("The submitted workflow or input changed during creation");
+  }
   }
 }
