@@ -431,6 +431,14 @@ async def _agent_loop(
         tokens_in, tokens_out, tool_calls = saved.tokens_in, saved.tokens_out, saved.tool_calls
         start_time -= saved.elapsed
 
+    async def approve_locally(*args, **kwargs):
+        nonlocal start_time
+        waiting_since = time.monotonic()
+        try:
+            return await local_approval(*args, **kwargs)
+        finally:
+            start_time += time.monotonic() - waiting_since
+
     while time.monotonic() - start_time < max_duration:
         if resume:
             saved, tool_result = resume
@@ -541,7 +549,7 @@ async def _agent_loop(
                     emit=emit,
                     set_status=set_status,
                     node=node,
-                    **({"local_approval": local_approval} if local_approval else {}),
+                    **({"local_approval": approve_locally} if local_approval is not None else {}),
                     **({"pause": pause_agent} if pause else {}),
                     **({"approval_writes": approval_writes} if approval_writes else {}),
                 )

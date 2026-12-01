@@ -61,8 +61,11 @@ treated as untrusted, and the refund policy still requires human approval.
 During a rollout from a runtime without durable waits, drain and stop the old
 workers before starting the new runtime against the same database. Old workers
 can fail durable waits on startup. Apply the additive migrations first and
-coordinate the matching web release. Before rolling back to an old runtime,
-drain all live work, including durable approval waits.
+coordinate the matching web release. Before replacing the runtime with a
+different code revision or model configuration, stop new admissions and
+drain all live work, including durable approval waits. A saved source export
+represents the engine and settings at run start; a checkpoint can recover
+after a restart of that same release.
 
 ## Configuration
 

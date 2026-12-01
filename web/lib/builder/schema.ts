@@ -258,8 +258,23 @@ export function validateWorkflowDetails(
         addNodeError(node.id, `Agent node “${name}” needs a system prompt.`);
       }
     }
-    if (node.type === "tool" && !node.config.tool) {
-      addNodeError(node.id, `Tool node “${name}” has no tool selected.`);
+    if (node.type === "tool") {
+      const { tool, arguments: args } = node.config;
+      if (!tool) {
+        addNodeError(node.id, `Tool node “${name}” has no tool selected.`);
+      } else {
+        const orderId = args?.order_id;
+        if (typeof orderId !== "string" || orderId.length === 0 || [...orderId].length > 40) {
+          addNodeError(node.id, `Tool node “${name}” needs an order_id of 1–40 characters.`);
+        }
+        const amount = args?.amount;
+        if (tool === "orders.refund" && (typeof amount !== "string" || !/^[0-9]{1,7}\.[0-9]{2}$/.test(amount))) {
+          addNodeError(node.id, `Tool node “${name}” needs an amount such as "49.90".`);
+        }
+        if (Object.keys(args ?? {}).some((key) => key !== "order_id" && !(key === "amount" && tool === "orders.refund"))) {
+          addNodeError(node.id, `Tool node “${name}” has unsupported arguments.`);
+        }
+      }
     }
     if (node.type === "llm" && !(node.config.prompt ?? "").trim()) {
       addNodeError(node.id, `LLM node “${name}” needs a prompt.`);

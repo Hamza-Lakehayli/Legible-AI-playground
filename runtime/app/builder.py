@@ -382,6 +382,16 @@ async def execute_workflow(
     current: GraphNode | None = start
     started = time.monotonic() - (saved.elapsed if saved else 0)
 
+    async def approve_locally(*args, **kwargs):
+        nonlocal started
+        waiting_since = time.monotonic()
+        try:
+            return await local_approval(*args, **kwargs)
+        finally:
+            started += time.monotonic() - waiting_since
+
+    approval_adapter = approve_locally if local_approval is not None else None
+
     async def step_event(node: GraphNode, status: str, **extra: Any) -> None:
         await emit(
             run_id,
@@ -452,7 +462,7 @@ async def execute_workflow(
                     policy_for=_spec_policy(spec),
                     node=ref,
                     finalize=False,
-                    local_approval=local_approval,
+                    local_approval=approval_adapter,
                     pause=save_pause if pause else None,
                     resume=(continuing.agent, resumed_result) if continuing else None,
                 )
@@ -490,7 +500,7 @@ async def execute_workflow(
                     result = await _invoke_tool_node(
                         run_id, workspace_id, user_id, tool, arguments,
                         mode=mode, emit=emit, set_status=set_status, node=ref,
-                        local_approval=local_approval, pause=save_pause if pause else None,
+                        local_approval=approval_adapter, pause=save_pause if pause else None,
                     )
                 output = json.dumps(result)
 

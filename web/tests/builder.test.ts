@@ -195,6 +195,19 @@ describe("validateWorkflow", () => {
     expect(errors).toEqual([]);
   });
 
+  it("catches invalid mock tool arguments before sending a run", () => {
+    const start = node("start", "start");
+    const end = node("end", "end");
+    const edges = [edge("start", "tool"), edge("tool", "end")];
+    const validate = (config: WorkflowNode["config"]) =>
+      validateWorkflow({ nodes: [start, node("tool", "tool", "Refund", config), end], edges });
+    expect(validate({ tool: "orders.refund", arguments: { order_id: "4821" } }).join(" ")).toContain("needs an amount");
+    expect(validate({ tool: "orders.refund", arguments: { order_id: "4821", amount: "49.90" } })).toEqual([]);
+    expect(validate({ tool: "orders.lookup", arguments: { order_id: "4821", amount: "49.90" } }).join(" "))
+      .toContain("unsupported arguments");
+    expect(validate({ tool: "orders.lookup", arguments: { order_id: "" } }).join(" ")).toContain("needs an order_id");
+  });
+
   it("accepts an always decision with only its true route or a default", () => {
     const nodes = [node("start", "start"), node("branch", "decision", "Check", { trueLabel: " " }), node("end", "end")];
     for (const label of [" YES ", " DEFAULT "]) {

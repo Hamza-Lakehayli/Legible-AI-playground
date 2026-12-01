@@ -179,7 +179,8 @@ def test_workflow_terminal_write_failure_is_not_a_second_outcome(monkeypatch):
 
 
 @pytest.mark.parametrize("kind", ["tool", "agent"])
-def test_workflow_resumes_prepared_tool_without_replay(monkeypatch, kind):
+@pytest.mark.parametrize("local", [False, True], ids=["hosted", "local"])
+def test_workflow_resumes_prepared_tool_without_replay(monkeypatch, kind, local):
     pool = _Pool()
     run_id, workspace_id = f"run_{uuid4().hex}", str(uuid4())
     _seed_run(pool, run_id, workspace_id)
@@ -201,6 +202,12 @@ def test_workflow_resumes_prepared_tool_without_replay(monkeypatch, kind):
     ]
     model_calls = []
     emitted, snapshots, outcomes = [], [], []
+    clock = SimpleNamespace(now=0)
+    for module in (builder, governed_agent):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(governed_agent, "_mock_tool_result", lambda tool, arguments: (
+        {"success": True} if tool == "orders.refund" else {"found": True}
+    ))
 
     async def model(messages, **kwargs):
         model_calls.append(len(messages))
@@ -223,9 +230,19 @@ def test_workflow_resumes_prepared_tool_without_replay(monkeypatch, kind):
     async def finish(run_id, outcome, payload):
         outcomes.append((outcome, payload))
 
+    async def approve(*args, **kwargs):
+        clock.now += 300
+        return "approved", None
+
+    async def set_status(*args, **kwargs):
+        pass
+
     async def scenario():
         monkeypatch.setattr(governed_agent, "_request_completion", model)
-        args = (run_id, "original input", graph, {"refund": spec}, emit, _no_op)
+        args = (run_id, "original input", graph, {"refund": spec}, emit, set_status)
+        if local:
+            await builder.execute_workflow(*args, local_approval=approve, finish=finish)
+            return
         await builder.execute_workflow(*args, pause=pause, finish=finish)
         assert not outcomes and len(snapshots) == 1
         assert not any(event == "tool.completed" for event, _ in emitted)
@@ -234,10 +251,11 @@ def test_workflow_resumes_prepared_tool_without_replay(monkeypatch, kind):
         assert snapshot.prepared.tool == "orders.refund"
         if kind == "agent":
             assert snapshot.agent.next_index == 1 and snapshot.agent.tokens_in == 3
+        clock.now += 300
         await builder.execute_workflow(*args, pause=pause, resume=(snapshot, {"success": True}), finish=finish)
 
     asyncio.run(scenario())
-    assert len(snapshots) == 1
+    assert len(snapshots) == (0 if local else 1)
     assert [payload["tool"] for event, payload in emitted if event == "tool.requested"] == (
         ["orders.refund", "orders.lookup"] if kind == "agent" else ["orders.refund"]
     )
