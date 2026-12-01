@@ -6,6 +6,7 @@ import { hash } from "@node-rs/argon2";
 import { signOut } from "@/lib/auth";
 import { getDb } from "@/lib/db";
 import { users, workspaces, subscriptions } from "@/lib/db/schema";
+import { reserveAuthAttempt } from "@/lib/auth-rate-limit";
 
 /**
  * Auth Server Actions — public endpoints (spec: each validates input
@@ -36,6 +37,9 @@ export async function registerUser(input: unknown): Promise<RegisterResult> {
   if (!db) return { ok: false, error: "Database is not configured." };
 
   const email = parsed.data.email.toLowerCase().trim();
+  if ((await reserveAuthAttempt("registration", email)).kind !== "allowed") {
+    return { ok: false, error: "Registration is temporarily unavailable. Try again in a few minutes." };
+  }
 
   const [existing] = await db
     .select({ id: users.id })

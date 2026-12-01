@@ -4,6 +4,7 @@ import { getSession } from "@/lib/session";
 import { getWorkspaceForUser } from "@/lib/data/workspace";
 import { getEntitlements } from "@/lib/entitlements";
 import { env } from "@/lib/env";
+import { reserveAuthAttempt } from "@/lib/auth-rate-limit";
 
 const TOKEN_TTL_SECONDS = 5 * 60;
 
@@ -22,6 +23,16 @@ export async function POST() {
   const session = await getSession();
   if (!session?.user?.id || !session.user.workspaceId) {
     return NextResponse.json({ error: "Sign in to start a live run." }, { status: 401 });
+  }
+
+  const reservation = await reserveAuthAttempt("mint", session.user.id);
+  if (reservation.kind === "limited") {
+    return NextResponse.json({ error: "Too many token requests. Try again shortly." }, {
+      status: 429, headers: { "Retry-After": String(reservation.retryAfter) },
+    });
+  }
+  if (reservation.kind === "unavailable") {
+    return NextResponse.json({ error: "Token issuance is temporarily unavailable." }, { status: 503 });
   }
 
   const workspace = await getWorkspaceForUser(session.user.id);
@@ -87,5 +98,5 @@ export async function POST() {
     token: `${payload}.${encode(signature)}`,
     expiresAt: now + TOKEN_TTL_SECONDS,
     runtimeUrl: env.NEXT_PUBLIC_RUNTIME_URL,
-  });
+  }, { headers: { "Cache-Control": "private, no-store" } });
 }
