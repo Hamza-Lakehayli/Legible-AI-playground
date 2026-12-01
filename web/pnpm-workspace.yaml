@@ -8,3 +8,4 @@ overrides:
   "@esbuild-kit/core-utils@3.3.2>esbuild": "0.25.12"
   # Update the lint suite together within eslint-config-next's declared range.
   "eslint-config-next@16.4.6>typescript-eslint": "8.73.0"
+  "eslint@9.39.5>cross-spawn": "7.1.0"
