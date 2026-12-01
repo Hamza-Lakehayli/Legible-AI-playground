@@ -70,6 +70,8 @@ class _Connection:
 
     async def execute(self, query, *args):
         sql = " ".join(query.split())
+        if sql.startswith(("DELETE FROM runtime.event_stream_leases", "INSERT INTO runtime.event_stream_leases")):
+            return
         if sql.startswith("SELECT pg_advisory_xact_lock"):
             return
         if sql.startswith("INSERT INTO runtime.runs"):
@@ -188,6 +190,8 @@ class _Connection:
 
     async def fetchrow(self, query, *args):
         sql = " ".join(query.split())
+        if "FROM runtime.event_stream_leases" in sql:
+            return {"total": 0, "workspace": 0}
         if "FROM runtime.workflow_checkpoints" in sql:
             return None
         if sql.startswith("SELECT status, worker_id FROM runtime.runs"):

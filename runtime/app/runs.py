@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from functools import partial
 from typing import Any, Literal
 from uuid import UUID, uuid4
+from anyio import move_on_after
 
 from asyncpg import Pool
 from fastapi import APIRouter, HTTPException, Request, status
@@ -718,6 +719,69 @@ async def run_source(run_id: str, request: Request) -> PlainTextResponse:
     })
 
 
+_STREAM_LOCK = 0x4C454749424C4502
+_STREAM_CAPACITY = 32
+_STREAM_WORKSPACE_CAPACITY = 4
+_STREAM_LEASE_SECONDS = 45
+_STREAM_RENEW_SECONDS = 12
+
+
+async def _reserve_stream(pool: Pool, workspace: str, lease_id: UUID) -> float:
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", _STREAM_LOCK)
+            await conn.execute("DELETE FROM runtime.event_stream_leases WHERE expires_at <= clock_timestamp()")
+            counts = await conn.fetchrow(
+                """SELECT count(*) AS total, count(*) FILTER (WHERE workspace_id = $1::uuid) AS workspace
+                   FROM runtime.event_stream_leases WHERE expires_at > clock_timestamp()""", workspace,
+            )
+            if counts["total"] >= _STREAM_CAPACITY or counts["workspace"] >= _STREAM_WORKSPACE_CAPACITY:
+                raise HTTPException(503, {"code": "event_stream_capacity", "message": "Event streams are at capacity."},
+                                    headers={"Retry-After": "5"})
+            entered = time.monotonic()
+            await conn.execute(
+                """INSERT INTO runtime.event_stream_leases (id, workspace_id, expires_at)
+                   VALUES ($1, $2::uuid, clock_timestamp() + $3 * interval '1 second')""",
+                lease_id, workspace, _STREAM_LEASE_SECONDS,
+            )
+    return entered
+
+
+async def _renew_stream(pool: Pool, lease_id: UUID) -> bool:
+    async with pool.acquire() as conn:
+        return bool(await conn.fetchval(
+            """UPDATE runtime.event_stream_leases
+               SET expires_at = clock_timestamp() + $2 * interval '1 second'
+               WHERE id = $1 AND expires_at > clock_timestamp() RETURNING true""",
+            lease_id, _STREAM_LEASE_SECONDS,
+        ))
+
+
+class _LeasedEventStream(StreamingResponse):
+    def __init__(self, pool: Pool, lease_id: UUID, body: AsyncIterator[str]):
+        super().__init__(
+            body, media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+        self.pool = pool
+        self.lease_id = lease_id
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await _release_stream(self.pool, self.lease_id)
+
+
+async def _release_stream(pool: Pool, lease_id: UUID) -> None:
+    try:
+        with move_on_after(2, shield=True):
+            async with pool.acquire() as conn:
+                await conn.execute("DELETE FROM runtime.event_stream_leases WHERE id = $1", lease_id)
+    except Exception:
+        logger.exception("Could not release event stream lease")
+
+
 @router.get("/runs/{run_id}/events")
 async def run_events(run_id: str, request: Request) -> StreamingResponse:
     claims = _claims_from_request(request)
@@ -739,11 +803,32 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
     except ValueError:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid Last-Event-ID")
 
+    lease_id = uuid4()
+    try:
+        leased_at = await _reserve_stream(pool, claims["ws"], lease_id)
+    except HTTPException:
+        raise
+    except BaseException:
+        await _release_stream(pool, lease_id)
+        raise
+
+    async def lease_alive() -> bool:
+        nonlocal leased_at
+        now = time.monotonic()
+        elapsed = now - leased_at
+        if elapsed >= _STREAM_LEASE_SECONDS:
+            return False
+        if elapsed >= _STREAM_RENEW_SECONDS:
+            if not await _renew_stream(pool, lease_id):
+                return False
+            leased_at = now
+        return True
+
     async def stream() -> AsyncIterator[str]:
         nonlocal cursor
         next_keep_alive = 0.0
         while True:
-            if await request.is_disconnected():
+            if await request.is_disconnected() or not await lease_alive():
                 return
             async with pool.acquire() as conn:
                 rows = await conn.fetch(
@@ -757,7 +842,7 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
                     run_id,
                     cursor,
                 )
-            if not rows:
+            if not rows or not await lease_alive():
                 return
             if rows[0]["seq"] is None:
                 current = rows[0]["status"]
@@ -771,6 +856,8 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
                 await asyncio.sleep(0.5)
                 continue
             for row in rows:
+                if not await lease_alive():
+                    return
                 cursor = row["seq"]
                 if row["type"] == "workflow.source" and str(run["user_id"]) != claims["sub"]:
                     continue
@@ -789,14 +876,11 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
                     f"data: {json.dumps(event, separators=(',', ':'))}\n\n"
                 )
 
-    return StreamingResponse(
-        stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    try:
+        return _LeasedEventStream(pool, lease_id, stream())
+    except BaseException:
+        await _release_stream(pool, lease_id)
+        raise
 
 
 @router.post("/approvals/{approval_id}")
