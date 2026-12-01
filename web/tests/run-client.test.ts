@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { createRunClient, RunCreationUncertain } from "../lib/run-client";
+import { createRunClient, RunCapacityError, RunCreationUncertain } from "../lib/run-client";
+import { watchRunStream } from "../lib/run-stream";
 
 const token = () => ({ token: "test-only", expiresAt: Date.now() / 1000 + 300, runtimeUrl: "http://runtime.test" });
 
@@ -47,5 +48,100 @@ describe("runtime client", () => {
     expect(request).toHaveBeenCalledTimes(1);
     await expect(client.createRun(token(), {})).rejects.toThrow("invalid graph");
     expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("treats only a recognized capacity rejection as safe to retry manually", async () => {
+    const request = vi.fn().mockResolvedValue(Response.json({ detail: { code: "run_capacity" } }, { status: 503 }));
+    await expect(createRunClient(request).createRun(token(), {})).rejects.toBeInstanceOf(RunCapacityError);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+});
+
+function watcher(request: typeof fetch, controller = new AbortController()) {
+  const client = createRunClient(request);
+  return {
+    runId: "run_test", signal: controller.signal, request,
+    issueToken: client.issueToken, invalidateToken: client.invalidateToken,
+    onEvent: vi.fn(), onConnected: vi.fn(), onRetry: vi.fn(), onUnavailable: vi.fn(), onEnd: vi.fn(),
+  };
+}
+
+const event = (seq: number) => `event: message.delta\r\ndata: ${JSON.stringify({
+  run_id: "run_test", seq, type: "message.delta", payload: { text: "résultat" }, ts: 1,
+})}\r\n\r\n`;
+const end = 'event: stream.end\ndata: {"status":"completed"}\n\n';
+
+describe("event stream", () => {
+  it("retries token service errors and EOF, applying split events only once", async () => {
+    vi.useFakeTimers();
+    try {
+      const firstEvent = new TextEncoder().encode(event(1));
+      const stream = new ReadableStream({
+        start(controller) {
+          for (const byte of firstEvent) controller.enqueue(Uint8Array.of(byte));
+          controller.close();
+        },
+      });
+      const request = vi.fn()
+        .mockResolvedValueOnce(Response.json({ error: "temporarily unavailable" }, { status: 503 }))
+        .mockResolvedValueOnce(Response.json(token()))
+        .mockResolvedValueOnce(new Response(stream))
+        .mockResolvedValueOnce(new Response(event(1) + event(2) + end));
+      const options = watcher(request);
+      const watch = watchRunStream(options);
+      await vi.advanceTimersByTimeAsync(3000);
+      await watch;
+      expect(options.onRetry).toHaveBeenCalledTimes(2);
+      expect(options.onEvent.mock.calls.map(([applied]) => [applied.seq, applied.payload.text]))
+        .toEqual([[1, "résultat"], [2, "résultat"]]);
+      expect(options.onEnd).toHaveBeenCalledWith("completed");
+      expect(request.mock.calls.at(-1)?.[1].headers["Last-Event-ID"]).toBe("1");
+      expect(request.mock.calls.filter(([url]) => url.endsWith("/runs"))).toHaveLength(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([200, 401, 403, 404])("refreshes just once on 401 and handles subsequent %i", async (status) => {
+    const request = vi.fn()
+      .mockResolvedValueOnce(Response.json({ ...token(), token: "old" }))
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(Response.json({ ...token(), token: "new" }))
+      .mockResolvedValueOnce(new Response(status === 200 ? end : null, { status }));
+    const options = watcher(request);
+    await watchRunStream(options);
+    expect(request).toHaveBeenCalledTimes(4);
+    expect(request.mock.calls[1][1].headers.Authorization).toBe("Bearer old");
+    expect(request.mock.calls[3][1].headers.Authorization).toBe("Bearer new");
+    expect(options.onUnavailable).toHaveBeenCalledTimes(status === 200 ? 0 : 1);
+    expect(options.onEnd).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
+  });
+
+  it("aborts retry waits without issuing another request", async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const request = vi.fn().mockRejectedValue(new TypeError("offline"));
+      const options = watcher(request, controller);
+      const watch = watchRunStream(options);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(options.onRetry).toHaveBeenCalledOnce();
+      controller.abort();
+      await watch;
+      await vi.runAllTimersAsync();
+      expect(request).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("cancels a stream reader on abort", async () => {
+    const controller = new AbortController();
+    const cancel = vi.fn();
+    const request = vi.fn().mockResolvedValueOnce(Response.json(token()))
+      .mockResolvedValueOnce(new Response(new ReadableStream({ cancel })));
+    const options = watcher(request, controller);
+    const watch = watchRunStream(options);
+    await vi.waitFor(() => expect(options.onConnected).toHaveBeenCalledOnce());
+    controller.abort();
+    await watch;
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(options.onRetry).not.toHaveBeenCalled();
   });
 });

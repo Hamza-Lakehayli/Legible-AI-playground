@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { verify } from "@node-rs/argon2";
 import { getDb } from "@/lib/db";
 import { users, workspaces } from "@/lib/db/schema";
+import { reserveAuthAttempt } from "@/lib/auth-rate-limit";
 
 /**
  * Auth.js v5 — credentials only for now (spec: GitHub login stays behind
@@ -22,11 +23,11 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         password: { label: "Password", type: "password" },
       },
       authorize: async (credentials) => {
-        const email = String(credentials?.email ?? "")
-          .toLowerCase()
-          .trim();
-        const password = String(credentials?.password ?? "");
-        if (!email || !password) return null;
+        const { email: rawEmail, password } = credentials ?? {};
+        if (typeof rawEmail !== "string" || rawEmail.length > 200 ||
+            typeof password !== "string" || !password || password.length > 200) return null;
+        const email = rawEmail.toLowerCase().trim();
+        if (!email || (await reserveAuthAttempt("login", email)).kind !== "allowed") return null;
 
         const db = getDb();
         if (!db) return null;

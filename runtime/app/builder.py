@@ -7,18 +7,25 @@ tool validation, and event attribution never diverge between surfaces.
 import json
 import logging
 import time
-from typing import Any, Literal
+from collections.abc import Awaitable, Callable
+from typing import Any, Literal, TypedDict
 
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
+from .model_requests import ModelRequestCancelled
 
-from .db import get_pool
 from .demos.governed_agent import (
     _TOOLS,
     _agent_loop,
+    _finish,
     _invoke_tool,
     _load_run_scope,
     _request_completion,
     _tool_id,
+    AgentContinuation,
+    ApprovalWrites,
+    TerminalWriter,
     TimeLimitExceeded,
     ToolRejected,
     validate_tool_arguments,
@@ -73,6 +80,96 @@ class WorkflowGraph(BaseModel):
     edges: list[GraphEdge] = Field(default_factory=list, max_length=80)
 
 
+class _NodeConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _AgentConfig(_NodeConfig):
+    agentId: str = Field(min_length=1, max_length=64)
+    input: str = Field(default="", max_length=4000)
+
+
+class _LlmConfig(_NodeConfig):
+    prompt: str = Field(min_length=1, max_length=4000)
+
+
+class _ToolConfig(_NodeConfig):
+    tool: Literal["orders.lookup", "orders.refund"]
+    arguments: dict[str, Any]
+    approval: Literal["ask", "auto"] = "ask"
+
+
+class _DecisionConfig(_NodeConfig):
+    mode: Literal["always", "contains", "equals"] = "always"
+    value: str = Field(default="", max_length=400)
+    trueLabel: str = Field(default="yes", max_length=40)
+    falseLabel: str = Field(default="no", max_length=40)
+
+
+_HOSTED_CONFIGS = {
+    "start": _NodeConfig, "end": _NodeConfig, "agent": _AgentConfig,
+    "llm": _LlmConfig, "tool": _ToolConfig, "decision": _DecisionConfig,
+}
+
+
+def validate_hosted_agent(spec: AgentSpec) -> None:
+    if len(spec.tools) > len(TOOL_IDS) or len(set(spec.tools)) != len(spec.tools):
+        raise ValueError("Agent tools must be distinct.")
+
+
+def normalize_hosted_workflow(
+    graph: WorkflowGraph, agents: dict[str, AgentSpec],
+) -> tuple[WorkflowGraph, dict[str, AgentSpec]]:
+    if len(agents) > 40 or any(not 1 <= len(key) <= 64 for key in agents):
+        raise ValueError("A workflow accepts up to 40 agent specs with IDs of 1 to 64 characters.")
+    for spec in agents.values():
+        validate_hosted_agent(spec)
+
+    nodes, referenced = [], {}
+    for node in graph.nodes:
+        try:
+            config = _HOSTED_CONFIGS[node.type].model_validate(node.config).model_dump(exclude_unset=True)
+            if node.type == "agent" and config["agentId"] in agents:
+                referenced[config["agentId"]] = agents[config["agentId"]]
+            if node.type == "tool":
+                config["approval"] = config.get("approval", "ask")
+                config["arguments"] = validate_tool_arguments(config["tool"], config["arguments"])
+        except ValueError as exc:
+            raise ValueError(f"Invalid configuration for node “{node.label or node.id}”.") from exc
+        nodes.append(node.model_copy(update={"config": config}))
+
+    normalized = graph.model_copy(update={"nodes": nodes})
+    validate_graph(normalized, referenced)
+    return normalized, referenced
+
+
+class PreparedTool(BaseModel):
+    tool: Literal["orders.lookup", "orders.refund"]
+    arguments: dict[str, Any]
+    risk: Literal["low", "high"]
+    node: dict[str, str]
+    execution_key: str
+
+
+class WorkflowContinuation(BaseModel):
+    version: Literal[1] = 1
+    graph: WorkflowGraph
+    agents: dict[str, AgentSpec]
+    input: str
+    last: str
+    node_id: str
+    steps: int = Field(ge=1, le=MAX_STEPS)
+    tokens_in: int
+    tokens_out: int
+    elapsed: float = Field(ge=0, allow_inf_nan=False)
+    prepared: PreparedTool
+    agent: AgentContinuation | None = None
+
+
+class _WorkflowPaused(Exception):
+    """Leave the graph before a prepared tool without finishing the run."""
+
+
 def validate_graph(graph: WorkflowGraph, agents: dict[str, AgentSpec]) -> None:
     """Raise ValueError with every structural problem in one message."""
     errors: list[str] = []
@@ -88,6 +185,9 @@ def validate_graph(graph: WorkflowGraph, agents: dict[str, AgentSpec]) -> None:
     if not ends:
         errors.append("The workflow needs at least one End node.")
 
+    edge_ids = [edge.id for edge in graph.edges]
+    if len(edge_ids) != len(set(edge_ids)):
+        errors.append("Edge ids must be unique.")
     for edge in graph.edges:
         if edge.source not in known:
             errors.append(f"Edge {edge.id} starts at a missing node.")
@@ -113,14 +213,27 @@ def validate_graph(graph: WorkflowGraph, agents: dict[str, AgentSpec]) -> None:
                 errors.append(f"Node “{node.label or node.id}” is unreachable from Start.")
 
     for node in graph.nodes:
-        if node.type == "end" and outgoing.get(node.id):
-            errors.append(f"End node “{node.label or node.id}” cannot have outgoing edges.")
+        name = node.label or node.id
+        branches = outgoing.get(node.id, [])
+        if node.type == "end":
+            if branches:
+                errors.append(f"End node “{name}” cannot have outgoing edges.")
+        elif node.type != "decision" and len(branches) != 1:
+            errors.append(f"Node “{name}” must have exactly one outgoing edge.")
         if node.type == "decision":
-            branches = outgoing.get(node.id, [])
-            if not branches:
-                errors.append(f"Decision “{node.label or node.id}” needs at least one branch.")
-            if any(not (edge.label or "").strip() for edge in branches):
-                errors.append(f"Every branch out of “{node.label or node.id}” needs a label.")
+            mode = _decision_mode(node.config)
+            labels = [_normalize_branch(edge.label) for edge in branches]
+            if mode not in {"always", "contains", "equals"}:
+                errors.append(f"Decision “{name}” has an unknown mode.")
+            if "" in labels:
+                errors.append(f"Every branch out of “{name}” needs a label.")
+            if len(labels) != len(set(labels)):
+                errors.append(f"Decision “{name}” has duplicate branch labels.")
+            if "default" not in labels:
+                for matched in (True,) if mode == "always" else (True, False):
+                    label = _normalize_branch(_branch_label(node.config, matched))
+                    if label not in labels:
+                        errors.append(f"Decision “{name}” needs a “{label}” branch or a “default”.")
         if node.type == "agent":
             agent_id = str(node.config.get("agentId") or "")
             if agent_id not in agents:
@@ -168,6 +281,9 @@ async def execute_agent_spec(
     spec: AgentSpec,
     emit,
     set_status,
+    *,
+    finish: TerminalWriter | None = None,
+    approval_writes: ApprovalWrites | None = None,
 ) -> None:
     workspace_id, user_id = await _load_run_scope(run_id)
     messages = [
@@ -186,17 +302,18 @@ async def execute_agent_spec(
             model=spec.model,
             policy_for=_spec_policy(spec),
             finalize=True,
+            finish=finish,
+            approval_writes=approval_writes,
         )
     except TimeLimitExceeded:
-        await emit(
+        await _finish(
             run_id,
-            "run.failed",
+            "failed",
             {
                 "code": "time_limit",
                 "message": "The run exceeded its execution time limit.",
-            },
+            }, emit, set_status, finish,
         )
-        await set_status(run_id, "failed", finished=True)
 
 
 def _render_template(template: str, state: dict[str, str]) -> str:
@@ -206,8 +323,22 @@ def _render_template(template: str, state: dict[str, str]) -> str:
     )
 
 
+def _decision_mode(config: dict[str, Any]) -> str:
+    mode = config.get("mode")
+    return "always" if mode is None else str(mode)
+
+
+def _normalize_branch(label: str | None) -> str:
+    return (label or "").strip().lower()
+
+
+def _branch_label(config: dict[str, Any], matched: bool) -> str:
+    configured = config.get("trueLabel" if matched else "falseLabel")
+    return ("" if configured is None else str(configured).strip()) or ("yes" if matched else "no")
+
+
 def _decision_matches(config: dict[str, Any], last: str) -> bool:
-    mode = str(config.get("mode") or "always")
+    mode = _decision_mode(config)
     value = str(config.get("value") or "")
     text = last.lower()
     if mode == "always":
@@ -226,21 +357,45 @@ async def execute_workflow(
     agents: dict[str, AgentSpec],
     emit,
     set_status,
+    *,
+    local_approval=None,
+    finish: TerminalWriter | None = None,
+    pause: Callable[[WorkflowContinuation], Awaitable[None]] | None = None,
+    resume: tuple[WorkflowContinuation, dict] | None = None,
 ) -> None:
+    saved, resumed_result = resume if resume is not None else (None, None)
+    if saved is not None:
+        task_input, graph, agents = saved.input, saved.graph, saved.agents
     validate_graph(graph, agents)
-    workspace_id, user_id = await _load_run_scope(run_id)
-    by_id = {node.id: node for node in graph.nodes}
+    workspace_id, user_id = (
+        await _load_run_scope(run_id) if local_approval is None else ("local", "local")
+    )
     outgoing: dict[str, list[GraphEdge]] = {node.id: [] for node in graph.nodes}
     for edge in graph.edges:
         outgoing[edge.source].append(edge)
 
-    start = next(node for node in graph.nodes if node.type == "start")
-    state = {"input": task_input, "last": ""}
-    tokens_in = 0
-    tokens_out = 0
-    steps = 0
+    start = next(
+        node for node in graph.nodes if (node.id == saved.node_id if saved else node.type == "start")
+    )
+    tokens_in = saved.tokens_in if saved else 0
+    tokens_out = saved.tokens_out if saved else 0
+    steps = saved.steps if saved else 0
     current: GraphNode | None = start
-    started = time.monotonic()
+    started = time.monotonic() - (saved.elapsed if saved else 0)
+
+    def account_model_wait(elapsed: float) -> None:
+        nonlocal started
+        started += elapsed
+
+    async def approve_locally(*args, **kwargs):
+        nonlocal started
+        waiting_since = time.monotonic()
+        try:
+            return await local_approval(*args, **kwargs)
+        finally:
+            started += time.monotonic() - waiting_since
+
+    approval_adapter = approve_locally if local_approval is not None else None
 
     async def step_event(node: GraphNode, status: str, **extra: Any) -> None:
         await emit(
@@ -256,17 +411,36 @@ async def execute_workflow(
             },
         )
 
-    try:
-        while current is not None:
-            if steps >= MAX_STEPS:
-                raise TimeLimitExceeded("The workflow reached its step limit.")
+    class State(TypedDict):
+        input: str
+        last: str
+
+    node_names = {node.id: f"step_{index}" for index, node in enumerate(graph.nodes)}
+
+    def bind_node(node: GraphNode):
+        async def run_node(state: State) -> Command:
+            nonlocal current, steps, tokens_in, tokens_out, saved
+            current = node
             if time.monotonic() - started > MAX_WORKFLOW_SECONDS:
                 raise TimeLimitExceeded("The workflow exceeded its time limit.")
-            steps += 1
-            node = current
+            continuing, saved = saved, None
+            if continuing is None:
+                if steps >= MAX_STEPS:
+                    raise TimeLimitExceeded("The workflow reached its step limit.")
+                steps += 1
+                await step_event(node, "entered")
             ref = _node_ref(node)
-            await step_event(node, "entered")
             output = ""
+
+            async def save_pause(prepared: dict, agent: AgentContinuation | None = None) -> None:
+                execution_key = f"{steps}:{agent.tool_calls if agent else 0}"
+                await pause(WorkflowContinuation(
+                    graph=graph, agents=agents, input=state["input"], last=state["last"],
+                    node_id=node.id, steps=steps, tokens_in=tokens_in, tokens_out=tokens_out,
+                    elapsed=time.monotonic() - started,
+                    prepared=PreparedTool(**prepared, execution_key=execution_key), agent=agent,
+                ))
+                raise _WorkflowPaused
 
             if node.type == "start":
                 output = state["input"]
@@ -293,6 +467,10 @@ async def execute_workflow(
                     policy_for=_spec_policy(spec),
                     node=ref,
                     finalize=False,
+                    local_approval=approval_adapter,
+                    pause=save_pause if pause else None,
+                    resume=(continuing.agent, resumed_result) if continuing else None,
+                    account_model_wait=account_model_wait,
                 )
                 tokens_in += result["tokens_in"]
                 tokens_out += result["tokens_out"]
@@ -300,9 +478,11 @@ async def execute_workflow(
 
             elif node.type == "llm":
                 prompt = _render_template(str(node.config.get("prompt") or ""), state)
+                model_started = time.monotonic()
                 result = await _request_completion(
                     [{"role": "user", "content": prompt}], tools=False
                 )
+                account_model_wait(time.monotonic() - model_started)
                 if result.get("_trace"):
                     await emit(run_id, "model.completed", {**result["_trace"], "node": ref})
                 message = result["choices"][0].get("message") or {}
@@ -316,130 +496,97 @@ async def execute_workflow(
                 await emit(run_id, "message.delta", {"text": content, "node": ref})
 
             elif node.type == "tool":
-                tool = str(node.config.get("tool") or "")
-                arguments = node.config.get("arguments") or {}
-                if not isinstance(arguments, dict):
-                    raise ValueError("Tool arguments must be a JSON object.")
-                arguments = validate_tool_arguments(tool, arguments)
-                mode = str(node.config.get("approval") or "ask")
-                result = await _invoke_tool_node(
-                    run_id,
-                    workspace_id,
-                    user_id,
-                    tool,
-                    arguments,
-                    mode=mode,
-                    emit=emit,
-                    set_status=set_status,
-                    node=ref,
-                )
+                if continuing:
+                    result = resumed_result
+                else:
+                    tool = str(node.config.get("tool") or "")
+                    arguments = node.config.get("arguments") or {}
+                    if not isinstance(arguments, dict):
+                        raise ValueError("Tool arguments must be a JSON object.")
+                    arguments = validate_tool_arguments(tool, arguments)
+                    mode = node.config.get("approval", "ask")
+                    result = await _invoke_tool_node(
+                        run_id, workspace_id, user_id, tool, arguments,
+                        mode=mode, emit=emit, set_status=set_status, node=ref,
+                        local_approval=approval_adapter, pause=save_pause if pause else None,
+                    )
                 output = json.dumps(result)
 
             elif node.type == "decision":
                 matched = _decision_matches(node.config, state["last"])
-                branch = str(
-                    node.config.get("trueLabel" if matched else "falseLabel")
-                    or ("yes" if matched else "no")
-                )
-                edges = outgoing.get(node.id, [])
-                chosen = next(
-                    (
-                        edge
-                        for edge in edges
-                        if (edge.label or "").strip().lower() == branch.lower()
-                    ),
-                    None,
-                )
-                if chosen is None:
-                    chosen = next(
-                        (
-                            edge
-                            for edge in edges
-                            if (edge.label or "").strip().lower() == "default"
-                        ),
-                        None,
-                    )
-                if chosen is None:
-                    raise ValueError(f"No branch matches “{branch}”.")
-                output = branch
+                branch = _branch_label(node.config, matched)
+                edges = {_normalize_branch(edge.label): edge for edge in outgoing[node.id]}
+                chosen = edges.get(_normalize_branch(branch)) or edges["default"]
                 await step_event(node, "completed", branch=branch, output=branch)
-                current = by_id.get(chosen.target)
-                continue
+                return Command(goto=node_names[chosen.target])
 
             elif node.type == "end":
                 output = state["last"] or state["input"]
 
             await step_event(node, "completed", output=output[:400])
-            state["last"] = output
             edges = outgoing.get(node.id, [])
             if node.type == "end":
-                current = None
-            elif not edges:
-                raise ValueError(
-                    f"Node “{_node_label(node)}” has no outgoing edge."
-                )
+                destination = END
             else:
-                current = by_id.get(edges[0].target)
+                destination = node_names[edges[0].target]
+            return Command(update={"last": output}, goto=destination)
 
-        pool = await get_pool()
-        if pool is None:
-            raise RuntimeError("Runtime database is not configured")
-        async with pool.acquire() as conn:
-            await conn.execute(
-                """UPDATE runtime.runs
-                   SET status = 'completed', tokens_in = $2, tokens_out = $3,
-                       ended_at = now()
-                   WHERE id = $1""",
-                run_id,
-                tokens_in,
-                tokens_out,
-            )
-        await emit(
-            run_id,
-            "run.completed",
-            {
-                "output": state["last"][:1000],
-                "steps": steps,
-                "tokens_in": tokens_in,
-                "tokens_out": tokens_out,
-            },
+        return run_node
+
+    try:
+        workflow = StateGraph(State)
+        for node in graph.nodes:
+            workflow.add_node(node_names[node.id], bind_node(node))
+        workflow.add_edge(START, node_names[start.id])
+        state = await workflow.compile().ainvoke(
+            {"input": task_input, "last": saved.last if saved else ""},
+            {"recursion_limit": MAX_STEPS + 2},
         )
-
+    except _WorkflowPaused:
+        return
+    except ModelRequestCancelled:
+        await _finish(run_id, "cancelled", {
+            "message": "The run was cancelled while waiting for the model.",
+        }, emit, set_status, finish)
     except ToolRejected as exc:
         final_status = "failed" if exc.decision == "rejected" else "expired"
-        await emit(
+        await _finish(
             run_id,
-            "run.failed" if exc.decision == "rejected" else "run.expired",
+            final_status,
             {
                 "code": exc.decision,
                 "message": "The requested action was not executed.",
-            },
+            }, emit, set_status, finish,
         )
-        await set_status(run_id, final_status, finished=True)
     except TimeLimitExceeded as exc:
-        await emit(
+        await _finish(
             run_id,
-            "run.failed",
-            {"code": "step_limit", "message": str(exc)},
+            "failed",
+            {"code": "step_limit", "message": str(exc)}, emit, set_status, finish,
         )
-        await set_status(run_id, "failed", finished=True)
     except Exception as exc:  # surfaced in the trace, never swallowed
         from .model_requests import ModelRequestError
 
         logger.exception("Workflow run failed: %s", run_id)
-        await emit(
+        await _finish(
             run_id,
-            "run.failed",
+            "failed",
             {
                 "code": "node_error",
                 "message": str(exc) if isinstance(exc, ModelRequestError) else "The workflow node failed.",
                 "node": _node_ref(current) if current else None,
                 "attempts": exc.attempts if isinstance(exc, ModelRequestError) else [],
-            },
+            }, emit, set_status, finish,
         )
-        # Persist the terminal event before exposing terminal status: otherwise
-        # an SSE reader can observe 'failed' and close before this event exists.
-        await set_status(run_id, "failed", finished=True)
+    else:
+        await _finish(
+            run_id, "completed", {
+                "output": state["last"][:1000],
+                "steps": steps,
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+            }, emit, set_status, finish,
+        )
 
 
 async def _invoke_tool_node(
@@ -453,7 +600,11 @@ async def _invoke_tool_node(
     emit,
     set_status,
     node: dict,
+    local_approval=None,
+    pause=None,
 ) -> dict:
+    if mode not in ("ask", "auto"):
+        raise ValueError("A tool node approval policy must be 'ask' or 'auto'.")
     risk = "high" if tool == "orders.refund" else "low"
     policy = "ask" if mode == "ask" else "allow"
     return await _invoke_tool(
@@ -467,4 +618,6 @@ async def _invoke_tool_node(
         emit=emit,
         set_status=set_status,
         node=node,
+        local_approval=local_approval,
+        pause=pause,
     )

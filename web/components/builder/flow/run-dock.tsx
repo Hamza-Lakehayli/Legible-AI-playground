@@ -154,6 +154,41 @@ export function RunDock({
             ) : null}
           </div>
 
+          {session.canDismissSavedRun ? (
+            <div className="px-4 pb-2">
+              <Button variant="secondary" size="sm" className="min-h-11" onClick={session.dismissSavedRun}>
+                Dismiss saved run
+              </Button>
+            </div>
+          ) : null}
+
+          {session.modelWait ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2">
+              <div role="status" className="text-sm">
+                <p className="font-medium">The model is taking longer than usual.</p>
+                <p className="text-muted">
+                  {session.modelWait.action === "cancel" ? "Cancelling the run…" :
+                    session.modelWait.action === "keep" ? "Wait extended by five minutes." :
+                      "The request is still running. Keep waiting to add five minutes to its limit."}
+                </p>
+              </div>
+              {session.modelWait.action !== "cancel" ? (
+                <div className="flex flex-wrap gap-2">
+                  <Button size="sm" variant="secondary" className="min-h-11" disabled={busy}
+                    onClick={() => void session.decideModelWait("cancel")}>
+                    Cancel run
+                  </Button>
+                  {session.modelWait.action === "pending" ? (
+                    <Button size="sm" className="min-h-11" disabled={busy}
+                      onClick={() => void session.decideModelWait("keep")}>
+                      Keep waiting
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           {approval ? (
             <div className="px-4 pb-3">
               <ApprovalCard

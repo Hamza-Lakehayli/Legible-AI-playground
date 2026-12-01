@@ -1,18 +1,67 @@
 import asyncio
 import base64
 import json
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import pytest
+import asyncpg
 
 from app import runs
 from app.main import app
+
+
+@pytest.mark.parametrize(("claims", "expected"), [
+    ({}, 15),
+    ({"limits": {"runs_per_day": 1}}, 1),
+    ({"limits": {"runs_per_day": 15}}, 15),
+    ({"limits": {"runs_per_day": 60}}, 60),
+])
+def test_read_signed_run_limits(claims, expected):
+    assert runs._runs_per_day(claims) == expected
+
+
+@pytest.mark.parametrize("limits", [
+    None, {}, [], {"runs_per_day": True}, {"runs_per_day": "15"},
+    {"runs_per_day": 15.0}, {"runs_per_day": 0}, {"runs_per_day": 61},
+])
+def test_reject_malformed_signed_run_limits(limits):
+    with pytest.raises(HTTPException) as error:
+        runs._runs_per_day({"limits": limits})
+    assert error.value.status_code == 403
+
+
+@pytest.mark.parametrize(("path", "chunks", "declared", "expected"), [
+    ("/runs", [b'{"input":', b'"fixture"}'], None, 201),
+    ("/runs", [b"{}"], "524289", 413),
+    ("/runs", [b" " * 262144, b" " * 262145], "2", 413),
+    ("/runs", [b"\xff"], None, 422),
+    ("/runs", [br'{"input":"\ud800"}'], None, 422),
+    ("/runs", [br'{"input":"\u0000"}'], None, 422),
+    ("/runs", [b"[" * 2000 + b"]" * 2000], None, 422),
+    ("/approvals/fixture", [b" " * 8193], None, 413),
+    ("/approvals/fixture", [b'{"decision":'], None, 422),
+])
+def test_runtime_bounds_json_before_reservation(monkeypatch, path, chunks, declared, expected):
+    pool = _Pool()
+    scope = {"ws": str(uuid4()), "sub": str(uuid4()), "demo": "governed-agent"}
+    monkeypatch.setattr(runs, "_claims_from_request", lambda *args, **kwargs: scope)
+    monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
+    monkeypatch.setattr(runs, "_schedule_worker", lambda *args: None)
+    headers = {"Content-Type": "application/json"}
+    if declared:
+        headers["Content-Length"] = declared
+    response = TestClient(app).post(path, content=iter(chunks), headers=headers)
+    assert response.status_code == expected
+    assert len(pool.connection.runs) == len(pool.connection.usage) == (1 if expected == 201 else 0)
 
 
 class _Acquire:
@@ -39,20 +88,26 @@ class _Connection:
         self.runs = {}
         self.events = {}
         self.approvals = {}
+        self.usage = {}
 
     def transaction(self):
         return _Transaction()
 
     async def execute(self, query, *args):
         sql = " ".join(query.split())
+        if sql.startswith(("DELETE FROM runtime.event_stream_leases", "INSERT INTO runtime.event_stream_leases")):
+            return
+        if sql.startswith("SELECT pg_advisory_xact_lock"):
+            return
         if sql.startswith("INSERT INTO runtime.runs"):
-            run_id, workspace_id, user_id, demo, model = args
+            run_id, workspace_id, user_id, demo, model, owner = args
             self.runs[run_id] = {
                 "workspace_id": workspace_id,
                 "user_id": user_id,
                 "demo": demo,
                 "status": "queued",
                 "model": model,
+                "worker_id": owner,
             }
         elif sql.startswith("INSERT INTO runtime.approvals"):
             approval_id, run_id, workspace_id, tool, arguments, expires_in = args
@@ -76,8 +131,14 @@ class _Connection:
                     "created_at": datetime.now(timezone.utc),
                 }
             )
+        elif sql.startswith("UPDATE runtime.runs SET status = $2, ended_at = now()"):
+            run_id, outcome, tokens_in, tokens_out = args
+            self.runs[run_id]["status"] = outcome
+            for key, value in (("tokens_in", tokens_in), ("tokens_out", tokens_out)):
+                if value is not None:
+                    self.runs[run_id][key] = value
         elif sql.startswith("UPDATE runtime.runs SET status = $2"):
-            run_id, run_status, _finished = args
+            run_id, run_status = args
             self.runs[run_id]["status"] = run_status
         elif sql.startswith("UPDATE runtime.runs SET status = 'completed'"):
             run_id, tokens_in, tokens_out = args
@@ -95,10 +156,9 @@ class _Connection:
                 decided_by=decided_by,
             )
         elif "UPDATE runtime.approvals SET status = 'expired'" in sql:
-            if "run_id = ANY" in sql:
-                run_ids = args[0]
+            if "run_id = $1" in sql:
                 for approval in self.approvals.values():
-                    if approval["run_id"] in run_ids and approval["status"] == "pending":
+                    if approval["run_id"] == args[0] and approval["status"] == "pending":
                         approval["status"] = "expired"
             else:
                 self.approvals[args[0]]["status"] = "expired"
@@ -107,6 +167,37 @@ class _Connection:
 
     async def fetchval(self, query, *args):
         sql = " ".join(query.split())
+        if sql.startswith("SELECT r.id FROM runtime.runs"):
+            approval = self.approvals.get(args[0])
+            return approval["run_id"] if approval and approval["workspace_id"] == args[1] else None
+        if sql.startswith("INSERT INTO runtime.approvals"):
+            approval_id, run_id, workspace_id, tool, arguments, risk, expires_in = args
+            await self.execute("INSERT INTO runtime.approvals", approval_id, run_id, workspace_id, tool, arguments, expires_in)
+            return self.approvals[approval_id]["expires_at"]
+        if sql.startswith("INSERT INTO runtime.usage_daily"):
+            workspace, day, limit = args
+            count = self.usage.get((workspace, day), 0)
+            if count < limit:
+                self.usage[(workspace, day)] = count + 1
+                return count + 1
+            return None
+        if sql.startswith("SELECT worker_id ="):
+            run_id, owner = args
+            return self.runs[run_id].get("worker_id") == owner
+        if sql.startswith("SELECT count(*) FROM runtime.runs"):
+            return sum(
+                run["status"] in {"queued", "running", "waiting"} and (not args or run["workspace_id"] == args[0])
+                for run in self.runs.values()
+            )
+        if "SELECT events.payload ->> 'python'" in sql:
+            run_id, workspace, author = args
+            run = self.runs.get(run_id)
+            if not run or (run["workspace_id"], run["user_id"]) != (workspace, author):
+                return None
+            return next((
+                event["payload"]["python"] for event in self.events.get(run_id, [])
+                if event["type"] == "workflow.source"
+            ), None)
         if "SELECT id FROM runtime.runs" in sql:
             run = self.runs.get(args[0])
             return args[0] if run else None
@@ -124,6 +215,15 @@ class _Connection:
 
     async def fetchrow(self, query, *args):
         sql = " ".join(query.split())
+        if "FROM runtime.event_stream_leases" in sql:
+            return {"total": 0, "workspace": 0}
+        if "FROM runtime.workflow_checkpoints" in sql:
+            return None
+        if sql.startswith("SELECT status, worker_id FROM runtime.runs"):
+            run = self.runs.get(args[0])
+            return {"status": run["status"], "worker_id": run.get("worker_id")} if run else None
+        if sql.startswith("SELECT utc_now::date"):
+            return {"day": datetime.now(timezone.utc).date(), "retry_after": 5}
         if sql.startswith("INSERT INTO runtime.run_events"):
             run_id, seq, event_type, payload = args
             event = {
@@ -138,7 +238,7 @@ class _Connection:
         if "FROM runtime.runs WHERE id = $1 AND workspace_id" in sql:
             run = self.runs.get(args[0])
             if run and run["workspace_id"] == args[1]:
-                return {"status": run["status"]}
+                return {"status": run["status"], "user_id": run["user_id"]}
             return None
         if "FROM runtime.runs WHERE id = $1" in sql:
             run = self.runs.get(args[0])
@@ -153,25 +253,22 @@ class _Connection:
             approval = self.approvals.get(args[0])
             if not approval or approval["workspace_id"] != args[1]:
                 return None
-            return approval.copy()
+            return {**approval, "expired": approval["expires_at"] <= datetime.now(timezone.utc)}
         raise AssertionError(f"Unexpected fetchrow: {sql}")
 
     async def fetch(self, query, *args):
         sql = " ".join(query.split())
-        if sql.startswith("UPDATE runtime.runs SET status = 'failed'"):
-            active = []
-            for run_id, run in self.runs.items():
-                if run["status"] in {"queued", "running", "waiting"}:
-                    run["status"] = "failed"
-                    active.append({"id": run_id})
-            return active
-        if "FROM runtime.run_events" in sql:
+        if sql.startswith("SELECT r.id FROM runtime.runs r"):
+            return [{"id": run_id} for run_id, run in self.runs.items()
+                    if run["status"] in {"queued", "running", "waiting"}]
+        if "LEFT JOIN LATERAL" in sql:
             run_id, after_seq = args
+            state = self.runs[run_id]["status"]
             return [
-                event
+                {**event, "status": state}
                 for event in self.events.get(run_id, [])
                 if event["seq"] > after_seq
-            ]
+            ][:100] or [{"seq": None, "status": state}]
         raise AssertionError(f"Unexpected fetch: {sql}")
 
 
@@ -207,6 +304,62 @@ def _auth(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
+def test_workflow_source_is_streamed_only_to_the_run_author(monkeypatch):
+    pool = _Pool()
+    key = Ed25519PrivateKey.generate()
+    public_key = _b64(key.public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw,
+    ))
+    workspace = str(uuid4())
+    author = _token(key, workspace)
+    teammate = _token(key, workspace)
+    monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
+    monkeypatch.setattr(runs, "get_settings", lambda: SimpleNamespace(
+        runtime_token_public_key=public_key, nvidia_model="test-model", max_active_runs=8, max_active_runs_per_workspace=2,
+    ))
+    monkeypatch.setattr("app.main.close_pool", _no_op)
+    monkeypatch.setattr("app.main.recover_interrupted_runs", _no_op)
+
+    async def workflow(run_id, _task, _graph, _agents, emit, set_status, *, finish, pause, resume):
+        await finish(run_id, "completed", {"output": "done"})
+
+    monkeypatch.setattr(runs, "execute_workflow", workflow)
+    with TestClient(app) as client:
+        response = client.post("/runs", headers=_auth(author), json={
+            "kind": "workflow", "input": "test",
+            "graph": {
+                "nodes": [{"id": "a", "type": "start"}, {"id": "b", "type": "end"}],
+                "edges": [{"id": "edge", "source": "a", "target": "b"}],
+            },
+        })
+        assert response.status_code == 201
+        url = f"/runs/{response.json()['run_id']}/events"
+        stream = client.get(url, headers=_auth(author))
+        assert "event: workflow.source" in stream.text
+        assert "Verbatim source modules" in stream.text
+        shared = client.get(url, headers=_auth(teammate))
+        assert "event: run.completed" in shared.text
+        assert "event: workflow.source" not in shared.text
+        run_id = response.json()["run_id"]
+        source_url = f"/runs/{run_id}/source"
+        events = pool.connection.events[run_id]
+        snapshot = next(e["payload"]["python"] for e in events if e["type"] == "workflow.source")
+        count = len(events)
+        status_before = pool.connection.runs[run_id].copy()
+        for _ in range(2):
+            result = client.get(source_url, headers=_auth(author))
+            assert result.content == snapshot.encode()
+            assert result.headers["cache-control"] == "private, no-store"
+        assert client.get(source_url, headers=_auth(teammate)).status_code == 404
+        assert client.get(source_url, headers=_auth(_token(key, str(uuid4())))).status_code == 404
+        assert client.get(source_url).status_code == 401
+        assert len(events) == count
+        assert pool.connection.runs[run_id] == status_before
+        assert pool.connection.approvals == {}
+        pool.connection.runs["old-run"] = status_before.copy()
+        assert client.get("/runs/old-run/source", headers=_auth(author)).status_code == 404
+
+
 def test_persisted_run_stream_and_resume(monkeypatch) -> None:
     pool = _Pool()
     private_key = Ed25519PrivateKey.generate()
@@ -224,13 +377,14 @@ def test_persisted_run_stream_and_resume(monkeypatch) -> None:
         lambda: SimpleNamespace(
             runtime_token_public_key=_b64(public_key),
             nvidia_model="test-model",
+            max_active_runs=8,
+            max_active_runs_per_workspace=2,
         ),
     )
 
-    async def fake_agent(run_id, _task_input, emit, set_status):
+    async def fake_agent(run_id, _task_input, emit, set_status, *, finish, approval_writes):
         await emit(run_id, "message.delta", {"text": "Order checked."})
-        await set_status(run_id, "completed", finished=True)
-        await emit(run_id, "run.completed", {"tokens_in": 3, "tokens_out": 4})
+        await finish(run_id, "completed", {"tokens_in": 3, "tokens_out": 4})
 
     monkeypatch.setattr(runs, "execute_governed_agent", fake_agent)
     monkeypatch.setattr("app.main.close_pool", _no_op)
@@ -360,6 +514,95 @@ def test_restart_marks_active_runs_failed_and_expires_approvals(monkeypatch) -> 
     assert pool.connection.events["run_interrupted"][0]["payload"]["code"] == "runtime_restarted"
 
 
+def test_terminal_transition_is_atomic_and_idempotent(monkeypatch):
+    url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Set LEGIBLE_TEST_DATABASE_URL to a migrated disposable database")
+    if urlsplit(url).path != "/legible_test":
+        raise RuntimeError("Run transition tests require a disposable database named legible_test")
+
+    async def scenario():
+        pool = await asyncpg.create_pool(url, min_size=2, max_size=2)
+        run_id = f"terminal_{uuid4().hex}"
+        monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
+        try:
+            await pool.execute(
+                """INSERT INTO runtime.runs (id, workspace_id, user_id, demo, status)
+                   VALUES ($1, $2, $3, 'governed-agent', 'running')""",
+                run_id, uuid4(), uuid4(),
+            )
+            insert_event = runs._insert_event
+
+            async def fail_after_insert(*args):
+                await insert_event(*args)
+                raise RuntimeError("fixture: fail inside terminal transaction")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(runs, "_insert_event", fail_after_insert)
+                with pytest.raises(runs.TerminalWriteError):
+                    await runs.finish_run(run_id, "completed", {"tokens_in": 7})
+            assert await pool.fetchval("SELECT status FROM runtime.runs WHERE id = $1", run_id) == "running"
+            assert not await pool.fetchval("SELECT count(*) FROM runtime.run_events WHERE run_id = $1", run_id)
+
+            await asyncio.gather(*(
+                runs.finish_run(run_id, "completed", {"tokens_in": 7}) for _ in range(2)
+            ))
+            await runs.finish_run(run_id, "failed", {})
+            row = await pool.fetchrow("SELECT status, tokens_in, ended_at FROM runtime.runs WHERE id = $1", run_id)
+            assert row["status"] == "completed" and row["tokens_in"] == 7 and row["ended_at"]
+            events = await pool.fetch("SELECT type FROM runtime.run_events WHERE run_id = $1", run_id)
+            assert [event["type"] for event in events] == ["run.completed"]
+        finally:
+            await pool.execute("DELETE FROM runtime.runs WHERE id = $1", run_id)
+            await pool.close()
+
+    asyncio.run(scenario())
+
+
+def test_stream_drains_batches_and_observes_terminal_commit_after_empty_poll(monkeypatch):
+    pool = _Pool()
+    run_id = "run_stream"
+    workspace, user = str(uuid4()), str(uuid4())
+    pool.connection.runs[run_id] = {"workspace_id": workspace, "user_id": user, "status": "running"}
+    monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
+    monkeypatch.setattr(runs, "_claims_from_request", lambda request: {"ws": workspace, "sub": user})
+    request = SimpleNamespace(headers={}, is_disconnected=lambda: _async_value(False))
+    reads = []
+    fetch = pool.connection.fetch
+    fetchval = pool.connection.fetchval
+
+    async def fetch_and_commit(sql, *args):
+        reads.append(args[1])
+        snapshot = await fetch(sql, *args)
+        if len(reads) == 1:
+            for i in range(1, 205):
+                await runs._insert_event(pool.connection, run_id, "message.delta", {"text": str(i)})
+            await runs.finish_run(run_id, "completed", {})
+        return snapshot
+
+    async def reject_split_read(sql, *args):
+        if sql == "SELECT status FROM runtime.runs WHERE id = $1":
+            raise AssertionError("Idle poll must read status and events together")
+        return await fetchval(sql, *args)
+
+    monkeypatch.setattr(pool.connection, "fetch", fetch_and_commit)
+    monkeypatch.setattr(pool.connection, "fetchval", reject_split_read)
+
+    async def scenario():
+        response = await runs.run_events(run_id, request)
+        frames = [frame async for frame in response.body_iterator]
+        assert frames[0] == ": keep-alive\n\n"
+        assert len(frames) == 207
+        assert frames[-2].startswith("id: 205\nevent: run.completed")
+        assert frames[-1] == 'event: stream.end\ndata: {"status": "completed"}\n\n'
+        assert reads == [0, 0, 100, 200, 205]
+        request.headers["last-event-id"] = "205"
+        reopened = await runs.run_events(run_id, request)
+        assert [frame async for frame in reopened.body_iterator] == [frames[-1]]
+
+    asyncio.run(scenario())
+
+
 def test_agent_time_limit_persists_a_terminal_failure(monkeypatch) -> None:
     from app.demos import governed_agent
 
@@ -435,6 +678,8 @@ def test_governed_agent_pauses_before_refund_and_resumes_after_decision(
         lambda: SimpleNamespace(
             runtime_token_public_key=_b64(public_key),
             nvidia_model="test-model",
+            max_active_runs=8,
+            max_active_runs_per_workspace=2,
         ),
     )
     calls = iter(

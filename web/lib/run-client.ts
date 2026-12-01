@@ -1,12 +1,28 @@
 export type ConnectionState = "idle" | "checking" | "reachable" | "unreachable" | "uncertain";
 export type RuntimeToken = { token: string; runtimeUrl: string; expiresAt: number };
 
+export const LAST_WORKFLOW_SOURCE_RUN = "legible.lastWorkflowSourceRun";
+
 export async function responseError(response: Response): Promise<string> {
   try {
-    const body = (await response.json()) as { error?: string; detail?: string };
-    return body.error ?? body.detail ?? `Request failed (${response.status}).`;
+    const body = await response.json();
+    const message = body?.error ?? body?.detail?.message ?? body?.detail;
+    if (typeof message === "string") return message;
   } catch {
-    return `Request failed (${response.status}).`;
+    // Some upstream errors do not have JSON bodies.
+  }
+  return `Request failed (${response.status}).`;
+}
+
+export class RuntimeTokenError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+export class RunCapacityError extends Error {
+  constructor() {
+    super("Runtime is at capacity. Try again shortly.");
   }
 }
 
@@ -14,6 +30,15 @@ export class RunCreationUncertain extends Error {
   constructor() {
     super("The run request lost its response. It may have started. Check Dashboard → Runs before starting another run.");
   }
+}
+
+function withAbort<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    void pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
 }
 
 /** Connectivity retries never create runs. Tokens live in memory, not storage. */
@@ -37,9 +62,10 @@ export function createRunClient(request: typeof fetch = fetch) {
           const response = await request("/api/playground/token", {
             method: "POST", signal: AbortSignal.timeout(10_000),
           });
-          if (!response.ok) throw new Error(await responseError(response));
+          if (!response.ok) throw new RuntimeTokenError(response.status, await responseError(response));
           const value = await response.json() as RuntimeToken;
-          if (!value.token || !value.runtimeUrl || !Number.isFinite(value.expiresAt)) {
+          if (typeof value?.token !== "string" || !value.token ||
+              typeof value.runtimeUrl !== "string" || !value.runtimeUrl || !Number.isFinite(value.expiresAt)) {
             throw new Error("Invalid runtime token response.");
           }
           cached = value;
@@ -47,6 +73,36 @@ export function createRunClient(request: typeof fetch = fetch) {
         })().finally(() => { pending = null; });
       }
       return pending;
+    },
+    invalidateToken(token?: RuntimeToken) {
+      if (!token || cached === token) cached = null;
+    },
+    async findCreatedRun(requestId: string, signal: AbortSignal): Promise<string | null> {
+      signal.throwIfAborted();
+      const auth = await withAbort(this.issueToken(), signal);
+      signal.throwIfAborted();
+      const response = await request(`${auth.runtimeUrl.replace(/\/$/, "")}/run-requests/${encodeURIComponent(requestId)}`, {
+        headers: { Authorization: `Bearer ${auth.token}` }, signal, cache: "no-store",
+      });
+      if (response.status === 404) return null;
+      if (response.status === 401) this.invalidateToken(auth);
+      if (!response.ok) throw new RuntimeTokenError(response.status, await responseError(response));
+      const body = await response.json();
+      if (typeof body?.run_id !== "string" || !body.run_id.trim()) throw new Error("Invalid run lookup response.");
+      return body.run_id;
+    },
+    async readWorkflowSource(runId: string, signal: AbortSignal): Promise<string> {
+      const auth = await this.issueToken();
+      const response = await request(
+        `${auth.runtimeUrl.replace(/\/$/, "")}/runs/${encodeURIComponent(runId)}/source`,
+        { headers: { Authorization: `Bearer ${auth.token}` }, signal, cache: "no-store" },
+      );
+      if (response.status === 401 || response.status === 403) {
+        throw new Error("Sign in again to view this run’s source.");
+      }
+      if (response.status === 404) throw new Error("This run has no available source snapshot.");
+      if (!response.ok) throw new Error("The runtime could not load the source. Try again.");
+      return response.text();
     },
     async createRun(auth: RuntimeToken, body: Record<string, unknown>): Promise<string> {
       // Never retry POST /runs: without an idempotency key a network failure
@@ -62,12 +118,16 @@ export function createRunClient(request: typeof fetch = fetch) {
         throw new RunCreationUncertain();
       }
       if (!response.ok) {
+        if (response.status === 503) {
+          const body = await response.json().catch(() => null);
+          if (body?.detail?.code === "run_capacity") throw new RunCapacityError();
+        }
         if (response.status >= 500) throw new RunCreationUncertain();
         throw new Error(await responseError(response));
       }
       try {
         const result = await response.json() as { run_id?: string };
-        if (!result.run_id) throw new Error("Missing run id");
+        if (typeof result?.run_id !== "string" || !result.run_id.trim()) throw new Error("Missing run id");
         return result.run_id;
       } catch {
         throw new RunCreationUncertain();

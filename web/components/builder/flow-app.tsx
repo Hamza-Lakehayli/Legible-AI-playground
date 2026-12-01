@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -31,7 +32,7 @@ import "@xyflow/react/dist/style.css";
 import Link from "next/link";
 import { ArrowLeft, Download, ListTree, Plus, Save, Upload, Undo2, Redo2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { useRunSession } from "@/components/console/use-run-session";
 import {
   NODE_LABELS,
@@ -57,26 +58,26 @@ import {
   getServerGraphDraftSnapshot,
   importBundle,
   loadSavedGraphs,
-  saveGraphDraft,
-  saveGraphs,
   subscribeSavedGraphs,
   subscribeDrafts,
 } from "@/lib/builder/store";
-import { persistWorkflowTransition, renameWorkflow, resolveWorkflowById } from "@/lib/builder/workflow-actions";
+import { renameWorkflow, resolveWorkflowById } from "@/lib/builder/workflow-actions";
 import { BuilderNodeCard, type BuilderNodeData } from "./flow/nodes";
 import { BuilderEdge, type BuilderEdgeData } from "./flow/edge";
 import { NodePicker } from "./flow/node-picker";
 import { NodeInspector } from "./flow/inspector";
 import { RunDock } from "./flow/run-dock";
+import { CodePanel } from "./flow/code-panel";
 import { WorkflowSwitcher } from "./workflow-switcher";
 import { useGraphHistory } from "./use-graph-history";
+import { useWorkflowPersistence } from "./use-workflow-persistence";
 import { duplicateNode } from "@/lib/builder/editing";
 import { usePlaygroundEntry } from "@/components/transitions/playground-entry-provider";
 
 type FlowNode = Node<BuilderNodeData>;
 type FlowEdge = Edge<BuilderEdgeData>;
 type Selection = { kind: "node" | "edge"; id: string } | null;
-type Picker = { x: number; y: number; edgeId?: string } | null;
+type Picker = { x: number; y: number; opener: HTMLButtonElement; edgeId?: string } | null;
 type AddNodeOptions = {
   edgeId?: string;
   shift?: { ids: Set<string>; dy: number };
@@ -154,13 +155,13 @@ function FlowAppInner() {
   const [selection, setSelection] = useState<Selection>(null);
   const [runFocusNodeId, setRunFocusNodeId] = useState<string | null>(null);
   const [picker, setPicker] = useState<Picker>(null);
+  const addNodeButton = useRef<HTMLButtonElement>(null);
   const [outlineOpen, setOutlineOpen] = useState(false);
+  const [editorTab, setEditorTab] = useState<"canvas" | "code">("canvas");
   const [runInput, setRunInput] = useState(DEFAULT_WORKFLOW_INPUT);
   const [notice, setNotice] = useState<string | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
-  const [draftStorageError, setDraftStorageError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
-  const [savedGraph, setSavedGraph] = useState<WorkflowSpec | null>(null);
+  const persistence = useWorkflowPersistence(graph, draftResolved);
 
   // Drag positions live outside the spec while a drag is in flight, so
   // autosave/validation/outline only run once, on drop.
@@ -219,17 +220,6 @@ function FlowAppInner() {
     };
   }, [requestId, draftResolved, viewportInitialized, nodesInitialized, measurementVersion, graph.nodes, signalReady]);
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      if (saveGraphDraft(graph)) {
-        setDraftStorageError(null);
-      } else {
-        setDraftStorageError("This workflow draft could not be saved in this browser. Check browser storage and try again.");
-      }
-    }, 500);
-    return () => window.clearTimeout(timer);
-  }, [graph]);
-
   const validation = useMemo(() => validateWorkflowDetails(graph), [graph]);
   const issues = validation.errors;
   const invalidIds = useMemo(() => new Set(validation.nodeErrors.keys()), [validation]);
@@ -272,8 +262,9 @@ function FlowAppInner() {
   }, [graph.nodes, dragPositions, invalidIds, selection, runFocusNodeId]);
 
   const openPickerForEdge = useCallback(
-    (edgeId: string, clientX: number, clientY: number) => {
-      setPicker({ x: clientX, y: clientY, edgeId });
+    (edgeId: string, opener: HTMLButtonElement) => {
+      const rect = opener.getBoundingClientRect();
+      setPicker({ x: rect.left, y: rect.bottom + 6, opener, edgeId });
     },
     [setPicker],
   );
@@ -284,9 +275,8 @@ function FlowAppInner() {
         ...current,
         edges: current.edges.map((edge) => edge.id === id ? { ...edge, label } : edge),
       }));
-      setSaved(false);
     },
-    [setGraph, setSaved],
+    [setGraph],
   );
 
   const flowEdges = useMemo<FlowEdge[]>(
@@ -485,9 +475,8 @@ function FlowAppInner() {
       setRunFocusNodeId(null);
       setSelection({ kind: "node", id: node.id });
       setPicker(null);
-      setSaved(false);
     },
-    [setGraph, setSaved, setSelection, setPicker, setRunFocusNodeId],
+    [setGraph, setSelection, setPicker, setRunFocusNodeId],
   );
 
   const insertOnEdge = useCallback(
@@ -545,9 +534,8 @@ function FlowAppInner() {
           node.id === id ? { ...node, label } : node,
         ),
       }));
-      setSaved(false);
     },
-    [setGraph, setSaved],
+    [setGraph],
   );
 
   const updateNodeConfig = useCallback(
@@ -565,9 +553,8 @@ function FlowAppInner() {
           return { ...node, config: next };
         }),
       }));
-      setSaved(false);
     },
-    [setGraph, setSaved],
+    [setGraph],
   );
 
   /** The agent config card lives inside the node, so patches merge into it. */
@@ -587,9 +574,8 @@ function FlowAppInner() {
             : node,
         ),
       }));
-      setSaved(false);
     },
-    [setGraph, setSaved],
+    [setGraph],
   );
 
   const deleteSelection = useCallback(() => {
@@ -619,6 +605,8 @@ function FlowAppInner() {
     graph: toRuntimeGraph(graph),
     agents: collectAgents(graph),
   }));
+  const workflowLocked = session.creationPending || session.runActive;
+  const applyImportRef = useRef<(text: string) => void>(() => {});
 
   function resetCanvasForWorkflow(next: WorkflowSpec) {
     resetGraph(next);
@@ -626,8 +614,6 @@ function FlowAppInner() {
     setSelection(null);
     setPicker(null);
     setDragPositions(new Map());
-    setSaved(false);
-    setSavedGraph(null);
     window.requestAnimationFrame(() => {
       void fitView({ padding: 0.28 });
     });
@@ -635,17 +621,11 @@ function FlowAppInner() {
 
   function transitionToWorkflow(next: WorkflowSpec): boolean {
     if (next.id === graph.id) return true;
-    if (session.runActive) {
+    if (workflowLocked) {
       setNotice("Finish or resolve the active run before switching workflows.");
       return false;
     }
-    const result = persistWorkflowTransition(
-      graph,
-      next,
-      loadSavedGraphs(),
-      saveGraphs,
-      saveGraphDraft,
-    );
+    const result = persistence.transition(next);
     if (!result.ok) {
       setStorageError(
         result.reason === "workflows"
@@ -656,7 +636,6 @@ function FlowAppInner() {
     }
 
     setStorageError(null);
-    setDraftStorageError(null);
     setNotice("Current workflow saved on this browser.");
     resetCanvasForWorkflow(next);
     return true;
@@ -679,10 +658,7 @@ function FlowAppInner() {
     const renamed = renameWorkflow(graph, name);
     if (!renamed) return false;
     setGraph(renamed);
-    setSaved(false);
-    setSavedGraph(null);
     setStorageError(null);
-    setDraftStorageError(null);
     setNotice("Workflow name updated.");
     return true;
   }
@@ -703,19 +679,8 @@ function FlowAppInner() {
   }
 
   function save() {
-    const next = [
-      ...loadSavedGraphs().filter((item) => item.id !== graph.id),
-      { ...graph, updatedAt: new Date().toISOString() },
-    ];
-    if (!saveGraphs(next)) {
-      setStorageError("This workflow could not be saved in this browser. Check browser storage and try again.");
-      return;
-    }
     setStorageError(null);
-    setDraftStorageError(null);
-    setSavedGraph(graph);
-    setSaved(true);
-    setNotice("Workflow saved in this browser. Export to keep a copy outside it.");
+    setNotice(persistence.save() ? "Workflow saved in this browser. Export to keep a copy outside it." : null);
   }
 
   function onExport() {
@@ -731,7 +696,10 @@ function FlowAppInner() {
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
-    const text = await file.text();
+    applyImportRef.current(await file.text());
+  }
+
+  function importWorkflow(text: string) {
     const result = importBundle(text, {
       graphs: [...loadSavedGraphs().filter((item) => item.id !== graph.id), graph],
     });
@@ -745,17 +713,11 @@ function FlowAppInner() {
     const selected = incoming.id === graph.id
       ? graph
       : result.graphs.find((item) => item.id === incoming.id) ?? incoming;
-    if (selected.id !== graph.id && session.runActive) {
+    if (selected.id !== graph.id && workflowLocked) {
       setNotice("Finish or resolve the active run before importing a different workflow.");
       return;
     }
-    const transition = persistWorkflowTransition(
-      graph,
-      selected,
-      result.graphs,
-      saveGraphs,
-      saveGraphDraft,
-    );
+    const transition = persistence.transition(selected, result.graphs);
     if (!transition.ok) {
       setStorageError(
         transition.reason === "workflows"
@@ -765,7 +727,6 @@ function FlowAppInner() {
       return;
     }
     setStorageError(null);
-    setDraftStorageError(null);
     if (selected.id !== graph.id) resetCanvasForWorkflow(selected);
     setNotice(
       `Imported ${result.added} workflow${result.added === 1 ? "" : "s"}${
@@ -774,9 +735,18 @@ function FlowAppInner() {
     );
   }
 
+  useLayoutEffect(() => {
+    applyImportRef.current = importWorkflow;
+  });
+
   function openPalette(event: ReactMouseEvent<HTMLButtonElement>) {
-    const rect = event.currentTarget.getBoundingClientRect();
-    setPicker({ x: rect.left, y: rect.bottom + 6 });
+    const opener = event.currentTarget;
+    const rect = opener.getBoundingClientRect();
+    setPicker({ x: rect.left, y: rect.bottom + 6, opener });
+  }
+
+  function restorePickerFocus(opener: HTMLButtonElement) {
+    (opener.isConnected ? opener : addNodeButton.current)?.focus({ preventScroll: true });
   }
 
   // Escape closes the floating inspector card (the picker has its own).
@@ -809,11 +779,15 @@ function FlowAppInner() {
     return order;
   }, [graph.nodes, graph.edges]);
 
+  const showCode = editorTab === "code";
+  const source = session.events.findLast((event) => event.type === "workflow.source")?.payload.python;
+
   return (
     <main id="playground-main" tabIndex={-1} aria-label="Workflow playground" className="flex h-dvh min-h-0 flex-col overflow-hidden bg-page outline-none" onFocusCapture={history.onFocusCapture} onBlurCapture={history.onBlurCapture}>
       <header className="z-[60] flex min-h-14 shrink-0 flex-wrap items-center gap-2.5 border-b border-line bg-surface px-3 py-2">
         <Link
           href="/"
+          onNavigate={() => persistence.flushDraft()}
           className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[4px] px-2 text-[13px] font-medium text-ink transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
         >
           <ArrowLeft className="size-3.5" aria-hidden />
@@ -823,15 +797,15 @@ function FlowAppInner() {
         <WorkflowSwitcher
           current={graph}
           savedWorkflows={savedWorkflows}
-          disabled={session.runActive}
+          disabled={workflowLocked}
           onSelect={onSelectWorkflow}
           onCreateFromTemplate={() => createWorkflow("refund")}
           onRename={onRenameWorkflow}
         />
-        {saved && savedGraph === graph ? <Badge variant="success">Saved</Badge> : null}
-        {storageError || draftStorageError ? (
+        {persistence.saved ? <Badge variant="success">Saved</Badge> : null}
+        {storageError || persistence.error ? (
           <p role="alert" className="max-w-56 text-xs text-danger">
-            {storageError ?? draftStorageError}
+            {storageError ?? persistence.error}
           </p>
         ) : null}
         {notice ? (
@@ -847,7 +821,7 @@ function FlowAppInner() {
             variant="secondary"
             size="sm"
             className="min-h-11 shrink-0 px-2.5 sm:px-3"
-            disabled={session.runActive}
+            disabled={workflowLocked}
             onClick={() => createWorkflow("blank")}
             aria-label="New workflow"
             title="New workflow"
@@ -901,7 +875,50 @@ function FlowAppInner() {
         />
       </header>
 
-      <div className="relative min-h-0 flex-1">
+        <div role="tablist" aria-label="Workflow editor" className="flex shrink-0 border-b border-line bg-surface px-3">
+          {(["canvas", "code"] as const).map((tab) => (
+            <button
+              key={tab}
+              id={`workflow-tab-${tab}`}
+              type="button"
+              role="tab"
+              aria-selected={editorTab === tab}
+              aria-controls={`workflow-panel-${tab}`}
+              tabIndex={editorTab === tab ? 0 : -1}
+              className={`min-h-11 border-b-2 px-4 text-sm font-medium focus-visible:outline-2 focus-visible:outline-accent ${editorTab === tab ? "border-accent text-ink" : "border-transparent text-muted"}`}
+              onClick={() => setEditorTab(tab)}
+              onKeyDown={(event) => {
+                if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                event.preventDefault();
+                const next = event.key === "Home" ? "canvas" : event.key === "End" ? "code" : tab === "canvas" ? "code" : "canvas";
+                setEditorTab(next);
+                document.getElementById(`workflow-tab-${next}`)?.focus();
+              }}
+            >
+              {tab === "canvas"
+                ? session.approval ? "Canvas · approval needed"
+                  : session.modelWait?.action === "pending" ? "Canvas · model waiting" : "Canvas"
+                : "Code"}
+            </button>
+          ))}
+        </div>
+        <section
+          id="workflow-panel-code"
+          role="tabpanel"
+          aria-labelledby="workflow-tab-code"
+          hidden={!showCode}
+          tabIndex={0}
+          className="min-h-0 flex-1 overflow-auto p-4"
+        >
+          {showCode && <CodePanel source={typeof source === "string" ? source : undefined} runId={session.runId} starting={session.busy && !session.runId} />}
+        </section>
+      <div
+        id="workflow-panel-canvas"
+        role="tabpanel"
+        aria-labelledby="workflow-tab-canvas"
+        hidden={showCode}
+        className="relative min-h-0 flex-1"
+      >
         <div ref={flowCanvasRef} className="flow-canvas absolute inset-0">
           <ReactFlow<FlowNode, FlowEdge>
             nodes={flowNodes}
@@ -941,10 +958,17 @@ function FlowAppInner() {
         </div>
 
         <div className="absolute top-3 left-3 z-20 flex items-center gap-1.5">
-          <Button size="sm" onClick={openPalette}>
+          <button
+            type="button"
+            ref={addNodeButton}
+            className={buttonVariants({ size: "sm" })}
+            onClick={openPalette}
+            aria-haspopup="menu"
+            aria-expanded={picker !== null && !picker.edgeId}
+          >
             <Plus className="size-3.5" aria-hidden />
             Add node
-          </Button>
+          </button>
           <Button
             variant="secondary"
             size="sm"
@@ -1039,7 +1063,6 @@ function FlowAppInner() {
             setGraph((current) => ({ ...current, nodes: [...current.nodes, copy] }));
             setRunFocusNodeId(null);
             setSelection({ kind: "node", id: copy.id });
-            setSaved(false);
           }}
         />
 
@@ -1056,7 +1079,10 @@ function FlowAppInner() {
           <NodePicker
             x={picker.x}
             y={picker.y}
-            onClose={() => setPicker(null)}
+            onClose={(restoreFocus) => {
+              setPicker(null);
+              if (restoreFocus) restorePickerFocus(picker.opener);
+            }}
             onPick={(kind) => {
               if (picker.edgeId) {
                 insertOnEdge(kind, picker.edgeId);
@@ -1068,6 +1094,7 @@ function FlowAppInner() {
                   screenToFlowPosition({ x: picker.x + 48, y: picker.y + 56 }),
                 );
               }
+              window.requestAnimationFrame(() => restorePickerFocus(picker.opener));
             }}
           />
         ) : null}

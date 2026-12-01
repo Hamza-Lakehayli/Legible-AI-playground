@@ -1,10 +1,20 @@
-import { pgSchema, pgTable, text, timestamp, integer, boolean, jsonb, uuid, uniqueIndex } from "drizzle-orm/pg-core";
+import { pgSchema, text, timestamp, integer, boolean, jsonb, uuid, uniqueIndex, primaryKey, index } from "drizzle-orm/pg-core";
 
 /**
  * Web schema — written by the Next.js app only (spec: "two schemas with
  * one writer each"). The runtime owns `runtime` and never reads `web`.
  */
 export const web = pgSchema("web");
+
+export const authRateLimits = web.table("auth_rate_limits", {
+  operation: text("operation").notNull(),
+  subject: text("subject").notNull(),
+  windowStart: timestamp("window_start", { withTimezone: true }).notNull(),
+  count: integer("count").notNull(),
+}, (t) => [
+  primaryKey({ columns: [t.operation, t.subject, t.windowStart] }),
+  index("auth_rate_limits_window_idx").on(t.windowStart),
+]);
 
 export const users = web.table("users", {
   id: uuid("id").defaultRandom().primaryKey(),

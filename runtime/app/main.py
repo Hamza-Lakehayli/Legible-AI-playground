@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import get_settings
 from .db import close_pool
-from .runs import _tasks, recover_interrupted_runs, router as runs_router
+from .runs import _tasks, reconcile_runs_periodically, recover_interrupted_runs, router as runs_router
 
 settings = get_settings()
 
@@ -14,12 +14,17 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await recover_interrupted_runs()
-    yield
-    for task in tuple(_tasks):
-        task.cancel()
-    if _tasks:
-        await asyncio.gather(*_tasks, return_exceptions=True)
-    await close_pool()
+    reconciler = asyncio.create_task(reconcile_runs_periodically())
+    try:
+        yield
+    finally:
+        reconciler.cancel()
+        await asyncio.gather(reconciler, return_exceptions=True)
+        workers = tuple(_tasks)
+        for task in workers:
+            task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        await close_pool()
 
 
 app = FastAPI(

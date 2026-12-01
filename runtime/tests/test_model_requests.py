@@ -7,6 +7,7 @@ import pytest
 from app import model_requests as models
 from app.config import Settings
 
+_COMPLETION = {"choices": [{"message": {"content": "Done."}}]}
 
 def setup_client(monkeypatch, handler, **settings):
     monkeypatch.setattr(models, "get_settings", lambda: Settings(
@@ -26,7 +27,7 @@ def test_fallback_is_attributed(monkeypatch, status):
 
     async def handler(request):
         calls.append(json.loads(request.content)["model"])
-        return httpx.Response(status if len(calls) == 1 else 200, json={"choices": [{}]})
+        return httpx.Response(status if len(calls) == 1 else 200, json=_COMPLETION)
 
     setup_client(monkeypatch, handler, fallback_model="secondary")
     result = run()
@@ -79,7 +80,7 @@ def test_shared_deadline_cancels_fallback(monkeypatch):
             await asyncio.sleep(10)
         finally:
             cancelled.append(True)
-        return httpx.Response(200, json={"choices": [{}]})
+        return httpx.Response(200, json=_COMPLETION)
 
     setup_client(monkeypatch, handler, fallback_model="secondary", model_request_budget_seconds=0.06)
     with pytest.raises(models.ModelRequestError, match="0.06s budget") as caught:
@@ -87,6 +88,80 @@ def test_shared_deadline_cancels_fallback(monkeypatch):
     assert cancelled == [True]
     assert calls == ["primary", "secondary"]
     assert caught.value.attempts[-1]["error"] == "deadline exceeded"
+
+
+def test_stalled_primary_reserves_time_for_fallback(monkeypatch):
+    calls = []
+
+    async def handler(request):
+        model = json.loads(request.content)["model"]
+        calls.append(model)
+        if model == "primary":
+            await asyncio.Event().wait()
+        return httpx.Response(200, json=_COMPLETION)
+
+    setup_client(monkeypatch, handler, fallback_model="secondary", model_request_budget_seconds=0.1)
+    assert run()["_trace"] == {"model": "secondary", "attempts": [
+        {"model": "primary", "error": "request timeout"}, {"model": "secondary"},
+    ]}
+    assert calls == ["primary", "secondary"]
+
+
+def test_reasoning_only_reply_uses_fallback(monkeypatch):
+    async def handler(request):
+        if json.loads(request.content)["model"] == "primary":
+            return httpx.Response(200, json={"choices": [{"message": {
+                "content": None, "reasoning_content": "Internal reasoning",
+            }}]})
+        return httpx.Response(200, json=_COMPLETION)
+
+    setup_client(monkeypatch, handler, fallback_model="secondary")
+    assert run()["_trace"]["attempts"] == [
+        {"model": "primary", "error": "empty model response"}, {"model": "secondary"},
+    ]
+
+
+@pytest.mark.parametrize("action", ["keep", "cancel", "pending"])
+def test_slow_completion_prompt_controls_the_same_request(monkeypatch, action):
+    calls = []
+    operations = []
+    cancelled = []
+
+    async def handler(request):
+        calls.append(request)
+        try:
+            await asyncio.sleep(0.15)
+            return httpx.Response(200, json=_COMPLETION)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    async def control(request_id, operation):
+        operations.append((request_id, operation))
+        return action
+
+    setup_client(monkeypatch, handler, model_request_budget_seconds=0.09)
+    monkeypatch.setattr(models, "SLOW_RESPONSE_SECONDS", 0.02)
+    monkeypatch.setattr(models, "WAIT_EXTENSION_SECONDS", 0.3)
+
+    async def run_controlled():
+        token = models.model_wait_control.set(control)
+        try:
+            return await models.request_completion({"model": "primary", "messages": []})
+        finally:
+            models.model_wait_control.reset(token)
+
+    if action == "keep":
+        assert asyncio.run(run_controlled())["choices"] == _COMPLETION["choices"]
+        assert not cancelled
+    else:
+        error = models.ModelRequestCancelled if action == "cancel" else models.ModelRequestError
+        with pytest.raises(error):
+            asyncio.run(run_controlled())
+        assert cancelled == [True]
+    assert len(calls) == 1
+    assert operations[0][1] == "prompt"
+    assert len({identifier for identifier, _ in operations}) == 1
 
 
 def test_external_cancellation_is_not_retried(monkeypatch):
@@ -115,7 +190,7 @@ def test_approval_wait_is_outside_each_model_request_budget(monkeypatch):
     monkeypatch.setattr(governed_agent, "get_pool", lambda: _async_value(_Pool()))
 
     async def completion(messages, **kwargs):
-        return await models.request_completion({"model": "primary", "messages": messages})
+        return await models.request_completion({"model": "primary", "messages": messages, "tools": governed_agent._TOOLS})
 
     async def approval_and_tool(*args, **kwargs):
         await asyncio.sleep(0.06)  # Longer than the model budget; still allowed.

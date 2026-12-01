@@ -2,15 +2,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { RunStateKind } from "@/components/console/run-state";
-import { createRunClient, responseError, RunCreationUncertain, type ConnectionState } from "@/lib/run-client";
+import { createRunClient, LAST_WORKFLOW_SOURCE_RUN, responseError, RunCreationUncertain, RuntimeTokenError, type ConnectionState } from "@/lib/run-client";
+import { isTerminalRunState, watchRunStream, type RunEvent, type TerminalRunState } from "@/lib/run-stream";
 
-export type RunEvent = {
-  run_id: string;
-  seq: number;
-  type: string;
-  payload: Record<string, unknown>;
-  ts: number;
-};
+export type { RunEvent } from "@/lib/run-stream";
 
 export type Approval = {
   id: string;
@@ -20,323 +15,375 @@ export type Approval = {
   reason: string;
 };
 
-/**
- * The run plumbing shared by every builder surface: token issue, SSE reader
- * with reconnect + resume, approval decisions, run state. The UI lives in
- * RunTrace / ApprovalCard / RunState so the surfaces cannot drift.
- *
- * `buildBody` is read through a ref, so callers can close over live editor
- * state without re-subscribing the stream.
- */
-export function useRunSession(
-  buildBody: (input: string) => Record<string, unknown>,
-) {
+const ACTIVE_RUN = "legible.activeRun";
+const PENDING_CREATION = "legible.pendingRunCreation";
+
+function pendingRequestId(raw: string | null): string | null {
+  try {
+    const value = JSON.parse(raw ?? "null");
+    return typeof value?.requestId === "string" &&
+      /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value.requestId) &&
+      Number.isFinite(value.startedAt) ? value.requestId : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearPendingCreation(id: string) {
+  if (pendingRequestId(sessionStorage.getItem(PENDING_CREATION)) === id) sessionStorage.removeItem(PENDING_CREATION);
+}
+
+function retryLookup(signal: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) return resolve();
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, 1000);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+function savedRunId(raw: string | null): string | null {
+  if (raw === null) return null;
+  try {
+    const value = JSON.parse(raw);
+    return typeof value?.runId === "string" && value.runId.trim() ? value.runId : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearSavedRun(id: string) {
+  if (savedRunId(sessionStorage.getItem(ACTIVE_RUN)) === id) sessionStorage.removeItem(ACTIVE_RUN);
+}
+
+export function useRunSession(buildBody: (input: string) => Record<string, unknown>) {
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [runId, setRunId] = useState<string | null>(null);
   const [runState, setRunState] = useState<RunStateKind | null>(null);
   const [approval, setApproval] = useState<Approval | null>(null);
   const [editedArguments, setEditedArguments] = useState("");
   const [busy, setBusy] = useState(false);
+  const [creationPending, setCreationPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [unavailableRun, setUnavailableRun] = useState<string | null>(null);
+  const [unavailableCreation, setUnavailableCreation] = useState<string | null>(null);
   const [client] = useState(() => createRunClient());
   const [connection, setConnection] = useState<ConnectionState>("idle");
   const startingRef = useRef(false);
-  const uncertainRef = useRef(false);
-  const lastEventId = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
-  const bodyRef = useRef(buildBody);
 
-  useEffect(() => {
-    bodyRef.current = buildBody;
-  });
+  const runActive = runState === "queued" || runState === "running" || runState === "waiting";
+  const wait = runActive ? events.findLast(({ type }) =>
+    type === "model.waiting" || type === "model.wait_decision" || type === "model.wait_closed"
+  )?.payload : undefined;
+  const modelWait = typeof wait?.request_id === "string" &&
+    (wait.action === "pending" || wait.action === "keep" || wait.action === "cancel")
+    ? { id: wait.request_id, action: wait.action }
+    : null;
 
-  const runActive =
-    runState === "queued" || runState === "running" || runState === "waiting";
+  async function decideModelWait(action: "keep" | "cancel") {
+    const signal = controllerRef.current?.signal;
+    if (!runId || !modelWait || !signal || signal.aborted) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const { token, runtimeUrl } = await client.issueToken();
+      signal.throwIfAborted();
+      const route = `/runs/${encodeURIComponent(runId)}/model-waits/${encodeURIComponent(modelWait.id)}/${action}`;
+      const response = await fetch(`${runtimeUrl.replace(/\/$/, "")}${route}`, {
+        method: "POST", headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+      });
+      if (!response.ok && response.status !== 409) throw new Error(await responseError(response));
+    } catch (reason) {
+      if (!signal.aborted) setError(reason instanceof Error ? reason.message : "Could not submit the wait decision.");
+    } finally {
+      if (!signal.aborted) setBusy(false);
+    }
+  }
 
-  const applyEvent = useCallback((event: RunEvent) => {
-    // Replayed events must not reinstate an approval or rewind the cursor.
-    if (event.seq <= lastEventId.current) return;
-    lastEventId.current = event.seq;
-    setEvents((current) => [...current, event]);
-    if (event.type === "approval.required") {
-      const payload = event.payload;
-      const nextApproval = {
-        id: String(payload.approval_id),
-        tool: String(payload.tool),
-        arguments: (payload.arguments ?? {}) as Record<string, unknown>,
-        risk: String(payload.risk ?? "high"),
-        reason: String(payload.reason ?? "A human decision is required."),
-      };
-      setApproval(nextApproval);
-      setEditedArguments(JSON.stringify(nextApproval.arguments, null, 2));
-      setRunState("waiting");
-    } else if (event.type === "run.started") {
-      setRunState("running");
-    } else if (
-      event.type === "run.completed" ||
-      event.type === "run.failed" ||
-      event.type === "run.expired"
-    ) {
+  const watch = useCallback((id: string, signal: AbortSignal, requestId?: string) => {
+    let sawSource = false;
+    let reachedTerminal = false;
+    const finish = (status: TerminalRunState) => {
+      reachedTerminal = true;
       setApproval(null);
       setEditedArguments("");
-      setRunState(event.type === "run.completed" ? "completed" : event.type === "run.failed" ? "failed" : "expired");
-      sessionStorage.removeItem("legible.activeRun");
-    } else if (event.type === "approval.resolved") {
-      setApproval(null);
-      if (event.payload.decision === "approved" || event.payload.decision === "edited") setRunState("running");
-    }
-  }, []);
-
-  const connectToRun = useCallback(
-    async (id: string, token: string, runtimeUrl: string, signal: AbortSignal) => {
-      const response = await fetch(
-        `${runtimeUrl.replace(/\/$/, "")}/runs/${encodeURIComponent(id)}/events`,
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Last-Event-ID": String(lastEventId.current),
-          },
-          signal,
-        },
-      );
-      if (!response.ok) throw new Error(await responseError(response));
-      if (!response.body) throw new Error("The runtime returned no event stream.");
+      setRunState(status);
       setError(null);
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let eventType = "message";
-      let data: string[] = [];
-      let streamEnded = false;
-
-      const dispatch = () => {
-        if (data.length) {
-          if (eventType === "stream.end") {
-            streamEnded = true;
-            sessionStorage.removeItem("legible.activeRun");
-          } else {
-            const event = JSON.parse(data.join("\n")) as RunEvent;
-            applyEvent(event);
-          }
+      try {
+        if (sawSource) sessionStorage.setItem(LAST_WORKFLOW_SOURCE_RUN, id);
+      } catch {
+        // The source is still available in the current stream.
+      }
+      try {
+        clearSavedRun(id);
+        if (requestId) clearPendingCreation(requestId);
+      } catch {
+        // Retain recoverable pointers if browser storage became unavailable.
+      }
+    };
+    const unavailable = (reason: string) => {
+      if (reachedTerminal) return;
+      setError(`Could not reopen the saved run: ${reason}`);
+      setUnavailableRun(id);
+      if (requestId) setUnavailableCreation(requestId);
+      setApproval(null);
+      setEditedArguments("");
+    };
+    return watchRunStream({
+      runId: id,
+      request: fetch,
+      issueToken: client.issueToken,
+      invalidateToken: client.invalidateToken,
+      signal,
+      onConnected: () => setError(null),
+      onRetry: (message) => { if (!reachedTerminal) setError(message); },
+      onUnavailable: unavailable,
+      onEnd: (status) => {
+        if (!reachedTerminal) {
+          if (status) finish(status);
+          else unavailable("The event stream ended without a final status.");
         }
-        eventType = "message";
-        data = [];
-      };
-
-      while (true) {
-        const { value, done } = await reader.read();
-        buffer += decoder.decode(value, { stream: !done });
-        const frames = buffer.split(/\r?\n\r?\n/);
-        buffer = frames.pop() ?? "";
-        for (const frame of frames) {
-          for (const line of frame.split(/\r?\n/)) {
-            if (line.startsWith("event:")) eventType = line.slice(6).trim();
-            else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
-          }
-          dispatch();
+      },
+      onEvent: (event) => {
+        setEvents((current) => [...current, event]);
+        if (event.type === "workflow.source") {
+          sawSource = true;
+        } else if (event.type === "approval.required") {
+          const payload = event.payload;
+          const nextApproval = {
+            id: String(payload.approval_id),
+            tool: String(payload.tool),
+            arguments: (payload.arguments ?? {}) as Record<string, unknown>,
+            risk: String(payload.risk ?? "high"),
+            reason: String(payload.reason ?? "A human decision is required."),
+          };
+          setApproval(nextApproval);
+          setEditedArguments(JSON.stringify(nextApproval.arguments, null, 2));
+          setRunState("waiting");
+        } else if (event.type === "approval.resolved") {
+          setApproval(null);
+          setEditedArguments("");
+          if (event.payload.decision === "approved" || event.payload.decision === "edited") setRunState("running");
+        } else if (event.type === "run.started") {
+          setRunState("running");
+        } else if (event.type.startsWith("run.")) {
+          const status = event.type.slice(4);
+          if (isTerminalRunState(status)) finish(status);
         }
-        if (done) {
-          dispatch();
-          return streamEnded;
+      },
+    });
+  }, [client]);
+
+  const promote = useCallback((id: string, requestId: string, signal: AbortSignal) => {
+    if (signal.aborted) return;
+    try {
+      sessionStorage.setItem(ACTIVE_RUN, JSON.stringify({ runId: id, requestId }));
+      clearPendingCreation(requestId);
+    } catch {
+      // Keep the creation pointer recoverable when the active pointer cannot be written.
+    }
+    setRunId(id);
+    setRunState("queued");
+    setConnection("reachable");
+    void watch(id, signal, requestId);
+  }, [watch]);
+
+  const reconcile = useCallback(async (requestId: string, signal: AbortSignal) => {
+    setCreationPending(true);
+    setBusy(true);
+    setError("Checking whether the runtime accepted the saved run…");
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+    const expiresAt = Date.now() + 30_000;
+    let explanation = "The run could not be located.";
+    while (!deadline.aborted && Date.now() < expiresAt) {
+      try {
+        const id = await client.findCreatedRun(requestId, deadline);
+        if (id && !deadline.aborted) {
+          promote(id, requestId, signal);
+          setBusy(false);
+          setCreationPending(false);
+          return;
+        }
+      } catch (reason) {
+        if (reason instanceof RuntimeTokenError && [401, 403, 422].includes(reason.status)) {
+          explanation = "The saved run could not be accessed.";
+          break;
         }
       }
-    },
-    [applyEvent],
-  );
+      await retryLookup(deadline);
+    }
+    if (signal.aborted) return;
+    setUnavailableCreation(requestId);
+    setConnection("uncertain");
+    setError(`${explanation} Check Dashboard → Runs before starting another run.`);
+    setBusy(false);
+    setCreationPending(false);
+  }, [client, promote]);
 
-  const issueToken = useCallback(() => client.issueToken(), [client]);
-  const retryConnection = useCallback(async () => {
-    if (uncertainRef.current) return false;
+  useEffect(() => {
+    const mounted = new AbortController();
+    queueMicrotask(() => {
+      if (mounted.signal.aborted || startingRef.current) return;
+      let raw: string | null;
+      let pendingRaw: string | null;
+      try {
+        raw = sessionStorage.getItem(ACTIVE_RUN);
+        pendingRaw = sessionStorage.getItem(PENDING_CREATION);
+      } catch {
+        return;
+      }
+      const requestId = pendingRequestId(pendingRaw);
+      const id = savedRunId(raw);
+      if (raw !== null && !id) {
+        sessionStorage.removeItem(ACTIVE_RUN);
+        setError("An invalid saved run was removed. You can start a new workflow.");
+      }
+      if (pendingRaw !== null && !requestId) sessionStorage.removeItem(PENDING_CREATION);
+      controllerRef.current = mounted;
+      if (id) {
+        setRunId(id);
+        setRunState("running");
+        const attachedRequest = JSON.parse(raw!).requestId;
+        void watch(id, mounted.signal, attachedRequest === requestId ? requestId ?? undefined : undefined);
+      } else if (requestId) {
+        void reconcile(requestId, mounted.signal);
+      }
+    });
+    return () => {
+      mounted.abort();
+      controllerRef.current?.abort();
+    };
+  }, [reconcile, watch]);
+
+  const dismissSavedRun = useCallback(() => {
+    if (!unavailableCreation && (!unavailableRun || unavailableRun !== runId)) return;
+    controllerRef.current?.abort();
+    if (unavailableRun) clearSavedRun(unavailableRun);
+    if (unavailableCreation) clearPendingCreation(unavailableCreation);
+    setUnavailableRun(null);
+    setUnavailableCreation(null);
+    setConnection("idle");
+    setRunId(null);
+    setRunState(null);
+    setApproval(null);
+    setEditedArguments("");
+    setEvents([]);
+    setError(null);
+    setBusy(false);
+  }, [runId, unavailableCreation, unavailableRun]);
+
+  const retryConnection = useCallback(async (signal?: AbortSignal) => {
     setConnection("checking");
     try {
       await client.checkConnection(process.env.NEXT_PUBLIC_RUNTIME_URL ?? "");
+      if (signal?.aborted) return false;
       setConnection("reachable");
       setError(null);
       return true;
     } catch {
+      if (signal?.aborted) return false;
       setConnection("unreachable");
       setError("Cannot reach runtime. Check the runtime service and try again.");
       return false;
     }
   }, [client]);
 
-  const watchRun = useCallback(
-    async (
-      id: string,
-      initialToken: string,
-      initialRuntimeUrl: string,
-      signal: AbortSignal,
-    ) => {
-      let token = initialToken;
-      let runtimeUrl = initialRuntimeUrl;
-      let attempts = 0;
-      while (!signal.aborted) {
-        try {
-          const ended = await connectToRun(id, token, runtimeUrl, signal);
-          if (ended) return;
-          setError("Connection interrupted. Reconnecting to the saved event stream.");
-        } catch (reason) {
-          if (signal.aborted) throw reason;
-          setError(
-            reason instanceof Error
-              ? `Stream disconnected: ${reason.message}. Reconnecting…`
-              : "Stream disconnected. Reconnecting…",
-          );
-        }
-        await new Promise((resolve) =>
-          window.setTimeout(resolve, Math.min(1000 * 2 ** attempts++, 5000)),
-        );
-        const refreshed = await issueToken();
-        token = refreshed.token;
-        runtimeUrl = refreshed.runtimeUrl;
-      }
-    },
-    [connectToRun, issueToken],
-  );
-
-  useEffect(() => {
-    let mounted = true;
-    const activeRun = sessionStorage.getItem("legible.activeRun");
-    if (activeRun) {
+  const start = useCallback(async (input: string) => {
+    if (startingRef.current) return;
+    try {
+      if (sessionStorage.getItem(ACTIVE_RUN) !== null || sessionStorage.getItem(PENDING_CREATION) !== null) return;
+    } catch {
+      setError("Browser storage is required to safely start a workflow.");
+      return;
+    }
+    startingRef.current = true;
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    setBusy(true);
+    setCreationPending(true);
+    setError(null);
+    setEvents([]);
+    setApproval(null);
+    setEditedArguments("");
+    setRunId(null);
+    setRunState(null);
+    setUnavailableRun(null);
+    let requestId: string | undefined;
+    try {
+      const body = structuredClone(buildBody(input));
+      if (!await retryConnection(controller.signal)) return;
+      const auth = await client.issueToken();
+      if (controller.signal.aborted) return;
+      const nextId = crypto.randomUUID();
       try {
-        const saved = JSON.parse(activeRun) as { runId: string };
-        if (!saved.runId) throw new Error("Missing run id");
-        void (async () => {
-          setBusy(true);
-          try {
-            const { token, runtimeUrl } = await issueToken();
-            if (!mounted) return;
-            setRunId(saved.runId);
-            setRunState("running");
-            setBusy(false);
-            const controller = new AbortController();
-            controllerRef.current = controller;
-            await watchRun(saved.runId, token, runtimeUrl, controller.signal);
-          } catch (reason) {
-            if (
-              mounted &&
-              !(reason instanceof DOMException && reason.name === "AbortError")
-            ) {
-              setError(
-                reason instanceof Error ? reason.message : "Could not resume the run.",
-              );
-            }
-          } finally {
-            if (mounted) setBusy(false);
-          }
-        })();
+        sessionStorage.setItem(PENDING_CREATION, JSON.stringify({ requestId: nextId, startedAt: Date.now() }));
       } catch {
-        sessionStorage.removeItem("legible.activeRun");
+        throw new Error("Could not save the run request in browser storage. The workflow was not sent.");
+      }
+      requestId = nextId;
+      const id = await client.createRun(auth, { ...body, request_id: requestId });
+      promote(id, requestId, controller.signal);
+    } catch (reason) {
+      if (controller.signal.aborted) return;
+      if (reason instanceof RunCreationUncertain && requestId) {
+        await reconcile(requestId, controller.signal);
+        return;
+      }
+      if (requestId) clearPendingCreation(requestId);
+      setError(reason instanceof Error ? reason.message : "Could not start the run.");
+      setRunState("failed");
+    } finally {
+      if (controllerRef.current === controller) {
+        startingRef.current = false;
+        if (!controller.signal.aborted) {
+          setBusy(false);
+          setCreationPending(false);
+        }
       }
     }
-    return () => {
-      mounted = false;
-      controllerRef.current?.abort();
-    };
-  }, [issueToken, watchRun]);
+  }, [buildBody, client, promote, reconcile, retryConnection]);
 
-  const start = useCallback(
-    async (input: string) => {
-      if (startingRef.current || uncertainRef.current || sessionStorage.getItem("legible.activeRun")) return;
-      startingRef.current = true;
-      controllerRef.current?.abort();
-      const controller = new AbortController();
-      controllerRef.current = controller;
-      setBusy(true);
-      setError(null);
-      setEvents([]);
-      setApproval(null);
-      setRunId(null);
-      setRunState(null);
-      lastEventId.current = 0;
-      try {
-        if (!await retryConnection()) return;
-        if (controller.signal.aborted) return;
-        const auth = await issueToken();
-        if (controller.signal.aborted) return;
-        const { token, runtimeUrl } = auth;
-        const id = await client.createRun(auth, bodyRef.current(input));
-        const result = { run_id: id };
-        setRunId(result.run_id);
-        setRunState("queued");
-        sessionStorage.setItem(
-          "legible.activeRun",
-          JSON.stringify({ runId: result.run_id }),
-        );
-        setBusy(false);
-        await watchRun(result.run_id, token, runtimeUrl, controller.signal);
-      } catch (reason) {
-        if (reason instanceof RunCreationUncertain) {
-          uncertainRef.current = true;
-          setConnection("uncertain");
+  const decideApproval = useCallback(async (decision: "approved" | "edited" | "rejected") => {
+    const signal = controllerRef.current?.signal;
+    if (!approval || !signal || signal.aborted) return;
+    setBusy(true);
+    setError(null);
+    try {
+      let argumentsValue: Record<string, unknown> | undefined;
+      if (decision === "edited") {
+        const parsed: unknown = JSON.parse(editedArguments);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Edited arguments must be a JSON object.");
         }
-        if (!(reason instanceof DOMException && reason.name === "AbortError")) {
-          setError(reason instanceof Error ? reason.message : "Could not start the run.");
-          if (!sessionStorage.getItem("legible.activeRun")) setRunState("failed");
-        }
-      } finally {
-        startingRef.current = false;
-        setBusy(false);
+        argumentsValue = parsed as Record<string, unknown>;
       }
-    },
-    [client, issueToken, retryConnection, watchRun],
-  );
-
-  const decideApproval = useCallback(
-    async (decision: "approved" | "edited" | "rejected") => {
-      if (!approval) return;
-      setBusy(true);
-      setError(null);
-      try {
-        let argumentsValue: Record<string, unknown> | undefined;
-        if (decision === "edited") {
-          const parsed: unknown = JSON.parse(editedArguments);
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            throw new Error("Edited arguments must be a JSON object.");
-          }
-          argumentsValue = parsed as Record<string, unknown>;
-        }
-        const { token, runtimeUrl } = await issueToken();
-        const response = await fetch(
-          `${runtimeUrl.replace(/\/$/, "")}/approvals/${encodeURIComponent(approval.id)}`,
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              decision,
-              ...(argumentsValue ? { arguments: argumentsValue } : {}),
-            }),
-          },
-        );
-        if (!response.ok) throw new Error(await responseError(response));
-      } catch (reason) {
-        setError(
-          reason instanceof Error ? reason.message : "Could not submit the decision.",
-        );
-      } finally {
-        setBusy(false);
+      const { token, runtimeUrl } = await client.issueToken();
+      if (signal.aborted) return;
+      const response = await fetch(`${runtimeUrl.replace(/\/$/, "")}/approvals/${encodeURIComponent(approval.id)}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ decision, ...(argumentsValue ? { arguments: argumentsValue } : {}) }),
+        signal,
+      });
+      if (!response.ok) throw new Error(await responseError(response));
+    } catch (reason) {
+      if (!signal.aborted) {
+        setError(reason instanceof Error ? reason.message : "Could not submit the decision.");
       }
-    },
-    [approval, editedArguments, issueToken],
-  );
+    } finally {
+      if (!signal.aborted) setBusy(false);
+    }
+  }, [approval, client, editedArguments]);
 
   return {
-    events,
-    runId,
-    runState,
-    approval,
-    editedArguments,
-    setEditedArguments,
-    busy,
-    error,
-    connection,
-    retryConnection,
-    runActive,
-    start,
-    decideApproval,
+    events, runId, runState, approval, editedArguments, setEditedArguments, busy, error, connection,
+    retryConnection, runActive, creationPending, start, decideApproval, modelWait, decideModelWait,
+    canDismissSavedRun: unavailableRun !== null || unavailableCreation !== null, dismissSavedRun,
   };
 }

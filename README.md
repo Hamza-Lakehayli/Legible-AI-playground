@@ -26,20 +26,28 @@ straight to the runtime for streamed runs using a short-lived signed token.
 
 ## Prerequisites
 
-- Node 20+ and pnpm 12 (`corepack enable`)
+- Node 22 and pnpm 12.11.2 (pinned in `web/package.json`)
 - Python 3.13
-- A Postgres database (Neon free tier works)
+- Postgres for sign-in, workspace data, and live runtime runs
 
 ## Running the web app
 
 ```bash
 cd web
-pnpm install
-cp .env.example .env.local    # add DATABASE_URL when ready
+pnpm install --frozen-lockfile
+cp .env.example .env.local
+node -e "require('node:fs').appendFileSync('.env.local', '\nAUTH_SECRET=' + require('node:crypto').randomBytes(32).toString('base64url') + '\n')"
 pnpm dev                      # http://localhost:3000
 ```
 
-Database (once `DATABASE_URL` is set):
+Generate a unique local Auth.js secret once, as shown above. The public site
+uses seed content without Postgres; live Playground runs are disabled in the
+template. For sign-in and workspace data, set `DATABASE_URL` and migrate.
+For live runs, configure both the web app and the runtime, then set
+`PLAYGROUND_LIVE_RUNS_ENABLED=true` in the web app. See [web setup](web/README.md)
+and [runtime setup](runtime/README.md).
+
+Database setup:
 
 ```bash
 pnpm db:generate   # generate drizzle migrations (already generated)

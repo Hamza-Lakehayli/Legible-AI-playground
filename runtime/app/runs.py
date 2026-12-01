@@ -1,38 +1,58 @@
 """Persisted run lifecycle and resumable event streams."""
 
 import asyncio
+import hashlib
 import json
 import logging
+import math
+import re
 import time
 from collections.abc import AsyncIterator
+from functools import partial
 from typing import Any, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
+from anyio import move_on_after
 
 from asyncpg import Pool
 from fastapi import APIRouter, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .auth import verify_token
 from .builder import (
     AgentSpec,
+    WorkflowContinuation,
     WorkflowGraph,
     execute_agent_spec,
     execute_workflow,
+    normalize_hosted_workflow,
     validate_graph,
+    validate_hosted_agent,
 )
 from .config import get_settings
 from .db import get_pool
-from .demos.governed_agent import execute_governed_agent
+from .demos.governed_agent import (
+    ApprovalWrites,
+    TerminalWriteError,
+    _APPROVAL_TIMEOUT_SECONDS,
+    _mock_tool_result,
+    _tool_id,
+    execute_governed_agent,
+)
+from .workflow_checkpoints import claim_resume, save_checkpoint
+from .model_requests import ModelRequestCancelled, model_wait_control
 
 router = APIRouter()
 _tasks: set[asyncio.Task[None]] = set()
 _TERMINAL = {"completed", "failed", "expired", "cancelled"}
+_ADMISSION_LOCK = 0x4C454749424C4501
+_LEASE_EXPIRY_SQL = "clock_timestamp() + interval '45 seconds'"
 logger = logging.getLogger(__name__)
 
 
 class StartRunBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    request_id: UUID | None = None
 
     input: str = Field(min_length=1, max_length=5000)
     kind: Literal["agent", "workflow"] = "agent"
@@ -46,6 +66,64 @@ class ApprovalBody(BaseModel):
 
     decision: Literal["approved", "edited", "rejected"]
     arguments: dict[str, Any] | None = None
+
+
+def _body_schema(model: type[BaseModel]) -> dict:
+    schema = model.model_json_schema()
+    definitions = schema.pop("$defs", {})
+
+    def inline(value):
+        if isinstance(value, dict):
+            if "$ref" in value:
+                return inline(definitions[value["$ref"].removeprefix("#/$defs/")])
+            return {key: inline(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [inline(item) for item in value]
+        return value
+
+    return {"requestBody": {"required": True, "content": {"application/json": {"schema": inline(schema)}}}}
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Expected a finite JSON number")
+    return number
+
+
+async def _read_bounded_json(request: Request, limit: int) -> Any:
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > limit:
+                raise HTTPException(413, "request body too large")
+        except ValueError:
+            pass
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > limit:
+            raise HTTPException(413, "request body too large")
+        raw.extend(chunk)
+    # PostgreSQL text and JSONB reject escaped NULs and unpaired surrogates.
+    return json.loads(raw.decode("utf-8"), parse_float=_finite_float, parse_constant=_finite_float,
+                      object_pairs_hook=_json_object)
+
+
+_INVALID_JSON_TEXT = re.compile(r"[\x00\ud800-\udfff]")
+
+
+def _json_object(pairs: list[tuple[str, Any]]) -> dict:
+    def check(value: Any) -> None:
+        if isinstance(value, str) and _INVALID_JSON_TEXT.search(value):
+            raise ValueError("Invalid character in JSON string")
+        if isinstance(value, list):
+            for item in value:
+                check(item)
+
+    for key, value in pairs:
+        check(key)
+        check(value)
+    return dict(pairs)
 
 
 async def _require_pool() -> Pool:
@@ -80,6 +158,16 @@ def _claims_from_request(request: Request, expected_demo: str | None = None) -> 
     return claims
 
 
+def _runs_per_day(claims: dict) -> int:
+    if "limits" not in claims:
+        return 15
+    limits = claims["limits"]
+    value = limits.get("runs_per_day") if isinstance(limits, dict) else None
+    if type(value) is not int or not 1 <= value <= 60:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "invalid run limits")
+    return value
+
+
 async def _insert_event(conn: Any, run_id: str, event_type: str, payload: dict) -> dict:
     exists = await conn.fetchval(
         "SELECT id FROM runtime.runs WHERE id = $1 FOR UPDATE",
@@ -109,54 +197,159 @@ async def _insert_event(conn: Any, run_id: str, event_type: str, payload: dict) 
     }
 
 
-async def _emit(run_id: str, event_type: str, payload: dict) -> dict:
+class WorkerLeaseLost(Exception):
+    """This worker no longer owns writes for the run."""
+
+
+async def _lock_owned_run(conn: Any, run_id: str, owner: UUID) -> None:
+    await conn.fetchval("SELECT id FROM runtime.runs WHERE id = $1 FOR UPDATE", run_id)
+    if not await conn.fetchval(
+        """SELECT worker_id = $2 AND lease_until > clock_timestamp()
+                  AND status IN ('queued', 'running', 'waiting')
+           FROM runtime.runs WHERE id = $1""",
+        run_id, owner,
+    ):
+        raise WorkerLeaseLost(run_id)
+
+
+async def _emit(run_id: str, event_type: str, payload: dict, *, owner: UUID | None = None) -> dict:
     pool = await _require_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
+            if owner is not None:
+                await _lock_owned_run(conn, run_id, owner)
             return await _insert_event(conn, run_id, event_type, payload)
 
 
-async def _set_status(run_id: str, run_status: str, *, finished: bool = False) -> None:
-    pool = await _require_pool()
-    async with pool.acquire() as conn:
-        await conn.execute(
-            """UPDATE runtime.runs SET status = $2,
-                   ended_at = CASE WHEN $3 THEN now() ELSE ended_at END
-               WHERE id = $1""",
-            run_id,
-            run_status,
-            finished,
+async def _reserve_admission(
+    conn: Any, workspace_id: str, limit: int, capacity: int, workspace_capacity: int,
+) -> None:
+    today = await conn.fetchrow(
+        """SELECT utc_now::date AS day,
+                  ceil(extract(epoch FROM utc_now::date + interval '1 day' - utc_now))::integer
+                      AS retry_after
+           FROM (SELECT clock_timestamp() AT TIME ZONE 'UTC' AS utc_now) AS clock"""
+    )
+    reserved = await conn.fetchval(
+        """INSERT INTO runtime.usage_daily (workspace_id, day, runs)
+           VALUES ($1::uuid, $2, 1)
+           ON CONFLICT (workspace_id, day) DO UPDATE SET runs = usage_daily.runs + 1
+           WHERE usage_daily.runs < $3
+           RETURNING runs""",
+        workspace_id, today["day"], limit,
+    )
+    if reserved is None:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS, "Daily workspace run limit reached",
+            headers={"Retry-After": str(today["retry_after"])},
+        )
+    active = await conn.fetchval(
+        "SELECT count(*) FROM runtime.runs WHERE status IN ('queued', 'running', 'waiting')"
+    )
+    workspace_active = await conn.fetchval(
+        """SELECT count(*) FROM runtime.runs WHERE status IN ('queued', 'running', 'waiting')
+           AND workspace_id = $1::uuid""",
+        workspace_id,
+    )
+    if active >= capacity or workspace_active >= min(workspace_capacity, capacity):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            {"code": "run_capacity", "message": "Runtime is at capacity. Try again shortly."},
+            headers={"Retry-After": "5"},
         )
 
 
-async def recover_interrupted_runs() -> None:
-    """Fail persisted work that lost its in-process model context at restart."""
+async def _set_status(run_id: str, run_status: str, *, owner: UUID) -> None:
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await _lock_owned_run(conn, run_id, owner)
+            await conn.execute("UPDATE runtime.runs SET status = $2 WHERE id = $1", run_id, run_status)
+
+
+async def _finish_locked(conn: Any, run_id: str, outcome: str, payload: dict) -> None:
+    await _insert_event(conn, run_id, f"run.{outcome}", payload)
+    await conn.execute(
+        """UPDATE runtime.runs SET status = $2, ended_at = now(),
+                  tokens_in = coalesce($3::integer, tokens_in),
+                  tokens_out = coalesce($4::integer, tokens_out),
+                  worker_id = NULL, lease_until = NULL
+           WHERE id = $1""",
+        run_id, outcome, payload.get("tokens_in"), payload.get("tokens_out"),
+    )
+
+
+async def finish_run(run_id: str, outcome: str, payload: dict, *, owner: UUID | None = None) -> None:
+    try:
+        pool = await _require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                current = await conn.fetchval(
+                    "SELECT status FROM runtime.runs WHERE id = $1 FOR UPDATE", run_id,
+                )
+                if current is None or current in _TERMINAL:
+                    return
+                if owner is not None:
+                    await _lock_owned_run(conn, run_id, owner)
+                await _finish_locked(conn, run_id, outcome, payload)
+    except WorkerLeaseLost:
+        raise
+    except Exception as exc:
+        raise TerminalWriteError(f"Could not record terminal outcome for {run_id}") from exc
+
+
+async def _fail_interrupted_locked(conn: Any, run_id: str, *, invalid: bool = False) -> None:
+    await conn.execute(
+        "UPDATE runtime.approvals SET status = 'expired' WHERE run_id = $1 AND status = 'pending'",
+        run_id,
+    )
+    await _finish_locked(conn, run_id, "failed", {
+        "code": "invalid_checkpoint" if invalid else "runtime_restarted",
+        "message": "The saved workflow could not be restored." if invalid else
+                   "The runtime restarted before this run completed.",
+    })
+
+
+async def recover_interrupted_runs(*, include_pending: bool = True) -> None:
+    """Reconcile durable waits and fail interrupted work that cannot be resumed."""
     pool = await get_pool()
     if pool is None:
         return
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            run_ids = await conn.fetch(
-                """UPDATE runtime.runs SET status = 'failed', ended_at = now()
-                   WHERE status IN ('queued', 'running', 'waiting')
-                   RETURNING id"""
+    cursor = ""
+    while True:
+        async with pool.acquire() as conn:
+            candidates = await conn.fetch(
+                """SELECT r.id FROM runtime.runs r
+                   WHERE r.id > $1 AND r.status IN ('queued', 'running', 'waiting')
+                     AND (r.worker_id IS NULL OR r.lease_until IS NULL OR r.lease_until <= clock_timestamp())
+                     AND ($2 OR r.status <> 'waiting' OR r.worker_id IS NOT NULL OR NOT EXISTS (
+                         SELECT 1 FROM runtime.workflow_checkpoints c JOIN runtime.approvals a
+                             ON a.id = c.approval_id AND a.run_id = c.run_id
+                         WHERE c.run_id = r.id AND c.version = 1 AND c.claimed_at IS NULL
+                           AND a.status = 'pending' AND a.expires_at > clock_timestamp()
+                     ))
+                   ORDER BY r.id LIMIT 32""",
+                cursor, include_pending,
             )
-            if run_ids:
-                await conn.execute(
-                    """UPDATE runtime.approvals SET status = 'expired'
-                       WHERE run_id = ANY($1::text[]) AND status = 'pending'""",
-                    [row["id"] for row in run_ids],
-                )
-                for row in run_ids:
-                    await _insert_event(
-                        conn,
-                        row["id"],
-                        "run.failed",
-                        {
-                            "code": "runtime_restarted",
-                            "message": "The runtime restarted before this run completed.",
-                        },
-                    )
+        if not candidates:
+            return
+        for row in candidates:
+            try:
+                await _dispatch_workflow_resume(row["id"], reconcile=True)
+            except Exception:
+                logger.exception("Could not reconcile run: %s", row["id"])
+        cursor = candidates[-1]["id"]
+        if len(candidates) < 32:
+            return
+
+
+async def reconcile_runs_periodically() -> None:
+    while True:
+        await asyncio.sleep(5)
+        try:
+            await recover_interrupted_runs(include_pending=False)
+        except Exception:
+            logger.exception("Could not scan for interrupted runs")
 
 
 def _failure_payload(exc: Exception) -> dict:
@@ -167,113 +360,545 @@ def _failure_payload(exc: Exception) -> dict:
     return {"code": "runtime_error", "message": "The run could not be completed."}
 
 
-async def _run_worker(run_id: str, task_input: str) -> None:
+async def _renew_lease(run_id: str, owner: UUID) -> None:
+    pool = await _require_pool()
+    while True:
+        await asyncio.sleep(10)
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                try:
+                    await _lock_owned_run(conn, run_id, owner)
+                except WorkerLeaseLost:
+                    return
+                await conn.execute(
+                    f"UPDATE runtime.runs SET lease_until = {_LEASE_EXPIRY_SQL} WHERE id = $1", run_id,
+                )
+
+
+async def _with_lease(worker, run_id: str, body, owner: UUID) -> None:
+    heartbeat = asyncio.create_task(_renew_lease(run_id, owner))
+    token = model_wait_control.set(partial(_control_model_wait, run_id, owner))
     try:
-        await _set_status(run_id, "running")
-        await execute_governed_agent(run_id, task_input, _emit, _set_status)
+        await worker(run_id, body, owner=owner)
+    finally:
+        model_wait_control.reset(token)
+        heartbeat.cancel()
+        result, = await asyncio.gather(heartbeat, return_exceptions=True)
+        if isinstance(result, Exception):
+            logger.error("Lease renewal stopped for run: %s", run_id, exc_info=result)
+
+
+def _worker_callbacks(owner: UUID):
+    return partial(_emit, owner=owner), partial(_set_status, owner=owner), partial(finish_run, owner=owner)
+
+
+async def _model_wait_state(conn, run_id: str, request_id: str) -> str | None:
+    return await conn.fetchval(
+        """SELECT payload->>'action' FROM runtime.run_events
+           WHERE run_id = $1 AND type IN ('model.waiting', 'model.wait_decision', 'model.wait_closed')
+             AND payload->>'request_id' = $2 ORDER BY seq DESC LIMIT 1""",
+        run_id, request_id,
+    )
+
+
+async def _control_model_wait(run_id: str, owner: UUID, request_id: str, operation: str) -> str | None:
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        if operation == "status":
+            return await _model_wait_state(conn, run_id, request_id)
+        async with conn.transaction():
+            await _lock_owned_run(conn, run_id, owner)
+            if operation == "prompt":
+                await _insert_event(conn, run_id, "model.waiting", {"request_id": request_id, "action": "pending"})
+                return "pending"
+            action = await _model_wait_state(conn, run_id, request_id)
+            if operation != "expire" or action != "keep":
+                await _insert_event(conn, run_id, "model.wait_closed", {"request_id": request_id, "action": "closed"})
+            return action
+
+
+@router.post("/runs/{run_id}/model-waits/{request_id}/{action}")
+async def decide_model_wait(run_id: str, request_id: UUID, action: Literal["keep", "cancel"], request: Request) -> dict:
+    claims = _claims_from_request(request)
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            run = await conn.fetchrow(
+                """SELECT status FROM runtime.runs WHERE id = $1
+                   AND workspace_id = $2::uuid AND user_id = $3::uuid FOR UPDATE""",
+                run_id, claims["ws"], claims["sub"],
+            )
+            if run is None:
+                raise HTTPException(404, "run not found")
+            current = await _model_wait_state(conn, run_id, request_id.hex)
+            if run["status"] != "running" or current not in {"pending", "keep", "cancel"}:
+                raise HTTPException(409, "The model is no longer waiting for a decision.")
+            if current != action:
+                if current == "cancel":
+                    raise HTTPException(409, "Cancellation is already in progress.")
+                await _insert_event(conn, run_id, "model.wait_decision", {"request_id": request_id.hex, "action": action})
+    return {"action": action}
+
+
+async def _create_approval_locked(conn: Any, run_id: str, workspace_id: str, payload: dict):
+    expires_at = await conn.fetchval(
+        """INSERT INTO runtime.approvals
+               (id, run_id, workspace_id, tool, arguments, risk, status, expires_at)
+           VALUES ($1, $2, $3::uuid, $4, $5::jsonb, $6, 'pending',
+                   clock_timestamp() + $7 * interval '1 second')
+           RETURNING expires_at""",
+        payload["approval_id"], run_id, workspace_id, payload["tool"],
+        json.dumps(payload["arguments"]), payload["risk"], payload["expires_in"],
+    )
+    await _insert_event(conn, run_id, "approval.required", payload)
+    return expires_at
+
+
+async def _create_legacy_approval(run_id: str, workspace_id: str, payload: dict, *, owner: UUID) -> None:
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await _lock_owned_run(conn, run_id, owner)
+            await _create_approval_locked(conn, run_id, workspace_id, payload)
+            await conn.execute("UPDATE runtime.runs SET status = $2 WHERE id = $1", run_id, "waiting")
+
+
+async def _expire_legacy_approval(run_id: str, approval_id: str, *, owner: UUID) -> bool:
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await _lock_owned_run(conn, run_id, owner)
+            return bool(await conn.fetchval(
+                """UPDATE runtime.approvals SET status = 'expired'
+                   WHERE id = $1 AND run_id = $2 AND status = 'pending' RETURNING id""",
+                approval_id, run_id,
+            ))
+
+
+def _approval_writes(owner: UUID) -> ApprovalWrites:
+    return ApprovalWrites(partial(_create_legacy_approval, owner=owner), partial(_expire_legacy_approval, owner=owner))
+
+
+async def _pause_workflow(run_id: str, snapshot: WorkflowContinuation, *, owner: UUID) -> None:
+    approval_id = f"approval_{uuid4().hex}"
+    prepared = snapshot.prepared
+    payload = {
+        "approval_id": approval_id, "tool": prepared.tool, "arguments": prepared.arguments,
+        "risk": prepared.risk, "node": prepared.node, "expires_in": _APPROVAL_TIMEOUT_SECONDS,
+        "reason": "This action requires a human decision.",
+    }
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await _lock_owned_run(conn, run_id, owner)
+            workspace = await conn.fetchval("SELECT workspace_id FROM runtime.runs WHERE id = $1", run_id)
+            expires_at = await _create_approval_locked(conn, run_id, str(workspace), payload)
+            if not await save_checkpoint(conn, run_id, approval_id, expires_at, snapshot.model_dump(mode="json")):
+                raise RuntimeError("Could not save workflow approval checkpoint")
+            await conn.execute(
+                "UPDATE runtime.runs SET status = 'waiting', worker_id = NULL, lease_until = NULL WHERE id = $1",
+                run_id,
+            )
+
+
+class InvalidWorkflowCheckpoint(ValueError):
+    """A saved boundary cannot safely be resumed."""
+
+
+def _load_continuation(row: Any) -> WorkflowContinuation:
+    try:
+        data = json.loads(row["snapshot"])
+        if row["version"] != 1 or not isinstance(data, dict) or type(data.get("version")) is not int:
+            raise ValueError("Unsupported checkpoint version")
+        snapshot = WorkflowContinuation.model_validate(data)
+        validate_graph(snapshot.graph, snapshot.agents)
+        node = next(node for node in snapshot.graph.nodes if node.id == snapshot.node_id)
+        prepared, agent = snapshot.prepared, snapshot.agent
+        if prepared.node.get("id") != node.id or prepared.tool != row["tool"]:
+            raise ValueError("Prepared call does not match the saved approval")
+        validate_tool_arguments(prepared.tool, prepared.arguments)
+        if node.type == "agent" and agent is not None:
+            spec = snapshot.agents[str(node.config["agentId"])]
+            call = agent.calls[agent.next_index - 1]
+            if (
+                call["id"] != agent.call_id or _tool_id(call["function"]["name"]) != prepared.tool
+                or prepared.tool not in spec.tools
+            ):
+                raise ValueError("Invalid saved agent call")
+        elif node.type != "tool" or agent is not None or node.config.get("tool") != prepared.tool:
+            raise ValueError("Invalid saved tool node")
+        if prepared.execution_key != f"{snapshot.steps}:{agent.tool_calls if agent else 0}":
+            raise ValueError("Invalid execution key")
+        return snapshot
+    except (TypeError, KeyError, IndexError, StopIteration, ValueError) as exc:
+        raise InvalidWorkflowCheckpoint("Workflow checkpoint could not be restored") from exc
+
+
+async def _lock_workflow_wait(conn: Any, run_id: str, reconcile: bool):
+    run = await conn.fetchrow("SELECT status, worker_id FROM runtime.runs WHERE id = $1 FOR UPDATE", run_id)
+    if not run or run["status"] in _TERMINAL:
+        return None
+    if run["status"] != "waiting" or run["worker_id"] is not None:
+        if reconcile:
+            live = await conn.fetchval(
+                "SELECT worker_id IS NOT NULL AND lease_until > clock_timestamp() FROM runtime.runs WHERE id = $1",
+                run_id,
+            )
+            if not live:
+                await _fail_interrupted_locked(conn, run_id)
+        return None
+
+    row = await conn.fetchrow(
+        """SELECT c.snapshot, c.version, c.claimed_at, a.id, a.tool, a.status, a.arguments,
+                  a.expires_at <= clock_timestamp() AS due
+           FROM runtime.workflow_checkpoints c JOIN runtime.approvals a
+             ON a.id = c.approval_id AND a.run_id = c.run_id
+           WHERE c.run_id = $1 FOR UPDATE OF a""",
+        run_id,
+    )
+    if row is None:
+        if reconcile:
+            await _fail_interrupted_locked(conn, run_id)
+        return None
+    try:
+        if row["claimed_at"] is not None:
+            raise InvalidWorkflowCheckpoint("Checkpoint has already been consumed")
+        snapshot = _load_continuation(row)
+        approval_status = row["status"]
+        arguments = None
+        if approval_status in {"edited", "approved"}:
+            try:
+                arguments = validate_tool_arguments(snapshot.prepared.tool, json.loads(row["arguments"]))
+            except (ValueError, TypeError) as exc:
+                raise InvalidWorkflowCheckpoint("Invalid saved approval arguments") from exc
+        elif approval_status not in {"rejected", "expired", "pending"}:
+            raise InvalidWorkflowCheckpoint("Unknown approval decision")
+    except InvalidWorkflowCheckpoint:
+        if not reconcile:
+            raise
+        await _fail_interrupted_locked(conn, run_id, invalid=True)
+        return None
+
+    if approval_status == "pending":
+        if not reconcile or not row["due"]:
+            return None
+        await conn.execute(
+            "UPDATE runtime.approvals SET status = 'expired' WHERE id = $1", row["id"],
+        )
+    return row["id"], snapshot, arguments
+
+
+async def _claim_workflow_resume(run_id: str, *, reconcile: bool = False):
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            wait = await _lock_workflow_wait(conn, run_id, reconcile)
+            if wait is None:
+                return None
+            approval_id, snapshot, arguments = wait
+            approval = await claim_resume(conn, run_id, approval_id)
+            if approval is None:
+                return None
+            decision = approval["decision"]
+            prepared = snapshot.prepared
+            resolution = {
+                "approval_id": approval["approval_id"], "decision": decision, "node": prepared.node,
+                "arguments": json.loads(approval["arguments"]) if decision == "edited" else None,
+                "decided_by": str(approval["decided_by"]) if approval["decided_by"] else None,
+            }
+            if decision in {"rejected", "expired"}:
+                await _insert_event(conn, run_id, "approval.resolved", resolution)
+                outcome = "failed" if decision == "rejected" else "expired"
+                await _finish_locked(conn, run_id, outcome, {
+                    "code": decision, "message": "The requested action was not executed.",
+                })
+                return None
+
+            existing = await conn.fetchval(
+                """SELECT result FROM runtime.workflow_tool_executions
+                   WHERE run_id = $1 AND execution_key = $2""",
+                run_id, prepared.execution_key,
+            )
+            if existing is None:
+                result = _mock_tool_result(prepared.tool, arguments)
+                await conn.execute(
+                    """INSERT INTO runtime.workflow_tool_executions (run_id, execution_key, result)
+                       VALUES ($1, $2, $3::jsonb)""",
+                    run_id, prepared.execution_key, json.dumps(result),
+                )
+                await _insert_event(conn, run_id, "approval.resolved", resolution)
+                await _insert_event(conn, run_id, "tool.completed", {
+                    "tool": prepared.tool, "result": result, "node": prepared.node,
+                })
+            else:
+                result = json.loads(existing)
+
+            owner = uuid4()
+            await conn.execute(
+                f"""UPDATE runtime.runs SET status = 'running', worker_id = $2,
+                       lease_until = {_LEASE_EXPIRY_SQL} WHERE id = $1""",
+                run_id, owner,
+            )
+            return owner, snapshot, result
+
+
+def _schedule_worker(worker, run_id: str, body, owner: UUID) -> None:
+    task = asyncio.create_task(_with_lease(worker, run_id, body, owner))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+
+
+async def _dispatch_workflow_resume(run_id: str, *, reconcile: bool = False) -> None:
+    claimed = await _claim_workflow_resume(run_id, reconcile=reconcile)
+    if claimed is None:
+        return
+    owner, snapshot, result = claimed
+    body = StartRunBody(kind="workflow", input=snapshot.input, graph=snapshot.graph, agents=snapshot.agents)
+    _schedule_worker(partial(_run_builder_worker, resume=(snapshot, result)), run_id, body, owner)
+
+
+async def _run_worker(run_id: str, task_input: str, *, owner: UUID) -> None:
+    emit, set_status, finish = _worker_callbacks(owner)
+    try:
+        await set_status(run_id, "running")
+        await execute_governed_agent(
+            run_id, task_input, emit, set_status, finish=finish, approval_writes=_approval_writes(owner),
+        )
     except asyncio.CancelledError:
         raise
+    except ModelRequestCancelled:
+        await finish(run_id, "cancelled", {"message": "The run was cancelled while waiting for the model."})
+    except WorkerLeaseLost:
+        return
+    except TerminalWriteError:
+        logger.exception("Could not persist outcome for run: %s", run_id)
     except Exception as exc:
         logger.exception("Governed-agent run failed: %s", run_id)
         try:
-            await _emit(
-                run_id,
-                "run.failed",
-                _failure_payload(exc),
-            )
-            await _set_status(run_id, "failed", finished=True)
+            await finish(run_id, "failed", _failure_payload(exc))
+        except WorkerLeaseLost:
+            return
         except Exception:
             logger.exception("Could not persist failure for run: %s", run_id)
 
 
-async def _run_builder_worker(run_id: str, body: StartRunBody) -> None:
+async def _run_builder_worker(
+    run_id: str, body: StartRunBody, *, owner: UUID,
+    resume: tuple[WorkflowContinuation, dict] | None = None,
+) -> None:
+    emit, set_status, finish = _worker_callbacks(owner)
     try:
-        await _set_status(run_id, "running")
+        await set_status(run_id, "running")
         if body.kind == "workflow":
+            from .workflow_source import workflow_source
+
             assert body.graph is not None
+            if resume is None:
+                await emit(run_id, "workflow.source", {"python": workflow_source(body.graph, body.agents)})
             await execute_workflow(
                 run_id,
                 body.input,
                 body.graph,
                 body.agents,
-                _emit,
-                _set_status,
+                emit,
+                set_status,
+                finish=finish,
+                pause=partial(_pause_workflow, run_id, owner=owner),
+                resume=resume,
             )
         else:
             assert body.spec is not None
-            await execute_agent_spec(run_id, body.input, body.spec, _emit, _set_status)
+            await execute_agent_spec(
+                run_id, body.input, body.spec, emit, set_status, finish=finish,
+                approval_writes=_approval_writes(owner),
+            )
     except asyncio.CancelledError:
         raise
+    except ModelRequestCancelled:
+        await finish(run_id, "cancelled", {"message": "The run was cancelled while waiting for the model."})
+    except WorkerLeaseLost:
+        return
+    except TerminalWriteError:
+        logger.exception("Could not persist outcome for run: %s", run_id)
     except Exception as exc:
         logger.exception("Builder run failed: %s", run_id)
         try:
-            await _emit(
-                run_id,
-                "run.failed",
-                _failure_payload(exc),
-            )
-            await _set_status(run_id, "failed", finished=True)
+            await finish(run_id, "failed", _failure_payload(exc))
+        except WorkerLeaseLost:
+            return
         except Exception:
             logger.exception("Could not persist failure for run: %s", run_id)
 
 
-@router.post("/runs", status_code=status.HTTP_201_CREATED)
+@router.post("/runs", status_code=status.HTTP_201_CREATED, openapi_extra=_body_schema(StartRunBody))
 async def start_run(request: Request) -> dict:
     claims = _claims_from_request(request, expected_demo="governed-agent")
+    daily_limit = _runs_per_day(claims)
     try:
-        body = StartRunBody.model_validate(await request.json())
-    except (ValueError, ValidationError) as exc:
+        body = StartRunBody.model_validate(await _read_bounded_json(request, 512 * 1024))
+    except (ValueError, RecursionError) as exc:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             "input must be a JSON object with a non-empty input (maximum 5000 characters)",
         ) from exc
 
-    if body.kind == "workflow":
-        if body.graph is None:
-            raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_CONTENT,
-                "a workflow run needs a graph",
-            )
-        try:
-            validate_graph(body.graph, body.agents)
-        except ValueError as exc:
-            raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_CONTENT,
-                str(exc),
-            ) from exc
-
     pool = await _require_pool()
     run_id = f"run_{uuid4().hex}"
+    owner = uuid4()
     settings = get_settings()
+    digest = None
+    if body.request_id is not None:
+        payload = body.model_dump(mode="json", exclude={"request_id"})
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     async with pool.acquire() as conn:
-        await conn.execute(
-            """INSERT INTO runtime.runs
-                   (id, workspace_id, user_id, demo, status, model)
-               VALUES ($1, $2::uuid, $3::uuid, $4, 'queued', $5)""",
-            run_id,
-            claims["ws"],
-            claims["sub"],
-            claims["demo"],
-            settings.nvidia_model,
-        )
-    await _emit(
-        run_id,
-        "run.started",
-        {
-            "demo": claims["demo"],
-            "model": settings.nvidia_model,
-            "kind": body.kind,
-        },
-    )
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", _ADMISSION_LOCK)
+            if body.request_id is not None:
+                existing = await conn.fetchrow(
+                    """SELECT id, status, request_digest FROM runtime.runs
+                       WHERE workspace_id = $1::uuid AND user_id = $2::uuid AND request_id = $3""",
+                    claims["ws"], claims["sub"], body.request_id,
+                )
+                if existing:
+                    if existing["request_digest"] != digest:
+                        raise HTTPException(409, "Request ID already belongs to a different run request")
+                    return {"run_id": existing["id"], "status": existing["status"]}
+            try:
+                if body.spec is not None:
+                    validate_hosted_agent(body.spec)
+                if body.kind == "workflow":
+                    if body.graph is None:
+                        raise ValueError("a workflow run needs a graph")
+                    body.graph, body.agents = normalize_hosted_workflow(body.graph, body.agents)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            await _reserve_admission(
+                conn, claims["ws"], daily_limit, settings.max_active_runs, settings.max_active_runs_per_workspace,
+            )
+            await conn.execute(
+                f"""INSERT INTO runtime.runs
+                       (id, workspace_id, user_id, demo, status, model, worker_id, lease_until)
+                   VALUES ($1, $2::uuid, $3::uuid, $4, 'queued', $5, $6, {_LEASE_EXPIRY_SQL})""",
+                run_id, claims["ws"], claims["sub"], claims["demo"], settings.nvidia_model, owner,
+            )
+            if body.request_id is not None:
+                await conn.execute(
+                    "UPDATE runtime.runs SET request_id = $2, request_digest = $3 WHERE id = $1",
+                    run_id, body.request_id, digest,
+                )
+            await _insert_event(conn, run_id, "run.started", {
+                "demo": claims["demo"],
+                "model": settings.nvidia_model,
+                "kind": body.kind,
+            })
 
     if body.kind == "workflow" or body.spec is not None:
-        task = asyncio.create_task(_run_builder_worker(run_id, body))
+        _schedule_worker(_run_builder_worker, run_id, body, owner)
     else:
-        task = asyncio.create_task(_run_worker(run_id, body.input))
-    _tasks.add(task)
-    task.add_done_callback(_tasks.discard)
+        _schedule_worker(_run_worker, run_id, body.input, owner)
     return {"run_id": run_id, "status": "queued"}
+
+
+@router.get("/run-requests/{request_id}")
+async def run_request(request_id: UUID, request: Request) -> JSONResponse:
+    claims = _claims_from_request(request)
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """SELECT id, status FROM runtime.runs
+               WHERE workspace_id = $1::uuid AND user_id = $2::uuid AND request_id = $3""",
+            claims["ws"], claims["sub"], request_id,
+        )
+    headers = {"Cache-Control": "private, no-store"}
+    if row is None:
+        raise HTTPException(404, "run request not found", headers=headers)
+    return JSONResponse({"run_id": row["id"], "status": row["status"]}, headers=headers)
+
+
+@router.get("/runs/{run_id}/source", response_class=PlainTextResponse)
+async def run_source(run_id: str, request: Request) -> PlainTextResponse:
+    claims = _claims_from_request(request)
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        source = await conn.fetchval(
+            """SELECT events.payload ->> 'python'
+               FROM runtime.run_events AS events
+               JOIN runtime.runs AS runs ON runs.id = events.run_id
+               WHERE runs.id = $1 AND runs.workspace_id = $2::uuid
+                 AND runs.user_id = $3::uuid AND events.type = 'workflow.source'
+               ORDER BY events.seq LIMIT 1""",
+            run_id, claims["ws"], claims["sub"],
+        )
+    if not source:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "source not found")
+    return PlainTextResponse(source, headers={
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+_STREAM_LOCK = 0x4C454749424C4502
+_STREAM_CAPACITY = 32
+_STREAM_WORKSPACE_CAPACITY = 4
+_STREAM_LEASE_SECONDS = 45
+_STREAM_RENEW_SECONDS = 12
+
+
+async def _reserve_stream(pool: Pool, workspace: str, lease_id: UUID) -> float:
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", _STREAM_LOCK)
+            await conn.execute("DELETE FROM runtime.event_stream_leases WHERE expires_at <= clock_timestamp()")
+            counts = await conn.fetchrow(
+                """SELECT count(*) AS total, count(*) FILTER (WHERE workspace_id = $1::uuid) AS workspace
+                   FROM runtime.event_stream_leases WHERE expires_at > clock_timestamp()""", workspace,
+            )
+            if counts["total"] >= _STREAM_CAPACITY or counts["workspace"] >= _STREAM_WORKSPACE_CAPACITY:
+                raise HTTPException(503, {"code": "event_stream_capacity", "message": "Event streams are at capacity."},
+                                    headers={"Retry-After": "5"})
+            entered = time.monotonic()
+            await conn.execute(
+                """INSERT INTO runtime.event_stream_leases (id, workspace_id, expires_at)
+                   VALUES ($1, $2::uuid, clock_timestamp() + $3 * interval '1 second')""",
+                lease_id, workspace, _STREAM_LEASE_SECONDS,
+            )
+    return entered
+
+
+async def _renew_stream(pool: Pool, lease_id: UUID) -> bool:
+    async with pool.acquire() as conn:
+        return bool(await conn.fetchval(
+            """UPDATE runtime.event_stream_leases
+               SET expires_at = clock_timestamp() + $2 * interval '1 second'
+               WHERE id = $1 AND expires_at > clock_timestamp() RETURNING true""",
+            lease_id, _STREAM_LEASE_SECONDS,
+        ))
+
+
+class _LeasedEventStream(StreamingResponse):
+    def __init__(self, pool: Pool, lease_id: UUID, body: AsyncIterator[str]):
+        super().__init__(
+            body, media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+        self.pool = pool
+        self.lease_id = lease_id
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await _release_stream(self.pool, self.lease_id)
+
+
+async def _release_stream(pool: Pool, lease_id: UUID) -> None:
+    try:
+        with move_on_after(2, shield=True):
+            async with pool.acquire() as conn:
+                await conn.execute("DELETE FROM runtime.event_stream_leases WHERE id = $1", lease_id)
+    except Exception:
+        logger.exception("Could not release event stream lease")
 
 
 @router.get("/runs/{run_id}/events")
@@ -282,7 +907,7 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
     pool = await _require_pool()
     async with pool.acquire() as conn:
         run = await conn.fetchrow(
-            "SELECT status FROM runtime.runs WHERE id = $1 AND workspace_id = $2::uuid",
+            "SELECT status, user_id FROM runtime.runs WHERE id = $1 AND workspace_id = $2::uuid",
             run_id,
             claims["ws"],
         )
@@ -292,35 +917,72 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
     last_event_id = request.headers.get("last-event-id", "0")
     try:
         cursor = int(last_event_id)
-        if cursor < 0:
+        if not 0 <= cursor <= 2_147_483_647:
             raise ValueError
     except ValueError:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid Last-Event-ID")
 
+    lease_id = uuid4()
+    try:
+        leased_at = await _reserve_stream(pool, claims["ws"], lease_id)
+    except HTTPException:
+        raise
+    except BaseException:
+        await _release_stream(pool, lease_id)
+        raise
+
+    async def lease_alive() -> bool:
+        nonlocal leased_at
+        now = time.monotonic()
+        elapsed = now - leased_at
+        if elapsed >= _STREAM_LEASE_SECONDS:
+            return False
+        if elapsed >= _STREAM_RENEW_SECONDS:
+            if not await _renew_stream(pool, lease_id):
+                return False
+            leased_at = now
+        return True
+
     async def stream() -> AsyncIterator[str]:
         nonlocal cursor
+        next_keep_alive = 0.0
         while True:
-            if await request.is_disconnected():
+            if await request.is_disconnected() or not await lease_alive():
                 return
             async with pool.acquire() as conn:
                 rows = await conn.fetch(
-                    """SELECT seq, type, payload, created_at
-                       FROM runtime.run_events
-                       WHERE run_id = $1 AND seq > $2
-                       ORDER BY seq""",
+                    """SELECT r.status, e.seq, e.type, e.payload, e.created_at
+                       FROM runtime.runs AS r
+                       LEFT JOIN LATERAL (
+                           SELECT seq, type, payload, created_at FROM runtime.run_events
+                           WHERE run_id = r.id AND seq > $2 ORDER BY seq LIMIT 100
+                       ) AS e ON true
+                       WHERE r.id = $1 ORDER BY e.seq""",
                     run_id,
                     cursor,
                 )
-                current = await conn.fetchval(
-                    "SELECT status FROM runtime.runs WHERE id = $1",
-                    run_id,
-                )
-
+            if not rows or not await lease_alive():
+                return
+            if rows[0]["seq"] is None:
+                current = rows[0]["status"]
+                if current in _TERMINAL:
+                    yield f"event: stream.end\ndata: {json.dumps({'status': current})}\n\n"
+                    return
+                now = time.monotonic()
+                if now >= next_keep_alive:
+                    next_keep_alive = now + 15
+                    yield ": keep-alive\n\n"
+                await asyncio.sleep(0.5)
+                continue
             for row in rows:
+                if not await lease_alive():
+                    return
+                cursor = row["seq"]
+                if row["type"] in {"workflow.source", "model.waiting", "model.wait_decision", "model.wait_closed"} and str(run["user_id"]) != claims["sub"]:
+                    continue
                 payload = row["payload"]
                 if isinstance(payload, str):
                     payload = json.loads(payload)
-                cursor = row["seq"]
                 event = {
                     "run_id": run_id,
                     "seq": row["seq"],
@@ -332,26 +994,26 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
                     f"id: {cursor}\nevent: {row['type']}\n"
                     f"data: {json.dumps(event, separators=(',', ':'))}\n\n"
                 )
-            if current in _TERMINAL and not rows:
-                yield "event: stream.end\ndata: {}\n\n"
-                return
-            if not rows:
-                yield ": keep-alive\n\n"
-                await asyncio.sleep(0.5)
 
-    return StreamingResponse(
-        stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    try:
+        return _LeasedEventStream(pool, lease_id, stream())
+    except BaseException:
+        await _release_stream(pool, lease_id)
+        raise
 
 
-@router.post("/approvals/{approval_id}")
-async def resolve_approval(approval_id: str, request: Request, body: ApprovalBody) -> dict:
+@router.post("/approvals/{approval_id}", openapi_extra=_body_schema(ApprovalBody))
+async def resolve_approval(approval_id: str, request: Request) -> dict:
     claims = _claims_from_request(request, expected_demo="governed-agent")
+    try:
+        body = ApprovalBody.model_validate(await _read_bounded_json(request, 8 * 1024))
+    except ValidationError as exc:
+        raise HTTPException(422, [
+            {**error, "loc": ["body", *error["loc"]]}
+            for error in exc.errors(include_context=False, include_url=False)
+        ]) from exc
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(422, "invalid approval JSON") from exc
     if body.decision not in {"approved", "edited", "rejected"}:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid decision")
     if body.decision == "edited" and body.arguments is None:
@@ -363,8 +1025,16 @@ async def resolve_approval(approval_id: str, request: Request, body: ApprovalBod
     expired = False
     async with pool.acquire() as conn:
         async with conn.transaction():
+            run_id = await conn.fetchval(
+                """SELECT r.id FROM runtime.runs r JOIN runtime.approvals a ON a.run_id = r.id
+                   WHERE a.id = $1 AND a.workspace_id = $2::uuid AND r.workspace_id = $2::uuid
+                   FOR UPDATE OF r""",
+                approval_id, claims["ws"],
+            )
+            if run_id is None:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "approval not found")
             approval = await conn.fetchrow(
-                """SELECT id, run_id, tool, arguments, status, expires_at
+                """SELECT id, run_id, tool, arguments, status, expires_at <= clock_timestamp() AS expired
                    FROM runtime.approvals
                    WHERE id = $1 AND workspace_id = $2::uuid
                    FOR UPDATE""",
@@ -375,7 +1045,7 @@ async def resolve_approval(approval_id: str, request: Request, body: ApprovalBod
                 raise HTTPException(status.HTTP_404_NOT_FOUND, "approval not found")
             if approval["status"] != "pending":
                 raise HTTPException(status.HTTP_409_CONFLICT, "approval is no longer pending")
-            if approval["expires_at"].timestamp() <= time.time():
+            if approval["expired"]:
                 await conn.execute(
                     """UPDATE runtime.approvals SET status = 'expired'
                        WHERE id = $1 AND status = 'pending'""",
@@ -405,6 +1075,10 @@ async def resolve_approval(approval_id: str, request: Request, body: ApprovalBod
                     json.dumps(arguments),
                     claims["sub"],
                 )
+    try:
+        await _dispatch_workflow_resume(run_id)
+    except Exception:
+        logger.exception("Could not dispatch approval decision for run: %s", run_id)
     if expired:
         raise HTTPException(status.HTTP_410_GONE, "approval has expired")
     return {"approval_id": approval_id, "status": body.decision}

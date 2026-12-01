@@ -55,6 +55,16 @@ https://docs.langchain.com/oss/python/langchain/models#reasoning. An
 OpenAI-compatible endpoint alone does not guarantee preservation of third-party
 reasoning fields; use and verify provider-specific adapters where necessary.
 
+### Follow-up: runnable Code tab
+
+The **Code** tab copies a source snapshot from an actual run, rather than
+generating a second implementation from the current draft. The runtime captures
+the workflow configuration and its Python execution modules at run start. Local
+execution uses those same modules with the user's provider key and terminal
+approval prompts. Canvas edits appear in the snapshot after the next run.
+This supersedes the draft-preview approach in the original
+[Code export plan](plans/playground-code-export.md).
+
 ---
 
 Reworks the playground around **two builders** with a chooser as the entry

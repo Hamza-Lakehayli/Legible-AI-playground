@@ -30,6 +30,8 @@ def _setup(monkeypatch, pool):
         lambda: SimpleNamespace(
             runtime_token_public_key=_b64(public_key),
             nvidia_model="test-model",
+            max_active_runs=8,
+            max_active_runs_per_workspace=2,
         ),
     )
     monkeypatch.setattr("app.main.close_pool", _no_op)
@@ -39,7 +41,6 @@ def _setup(monkeypatch, pool):
 
 def _patch_pool(monkeypatch, pool):
     monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
-    monkeypatch.setattr(builder, "get_pool", lambda: _async_value(pool))
     monkeypatch.setattr(governed_agent, "get_pool", lambda: _async_value(pool))
 
 
@@ -79,6 +80,51 @@ def _edge(source, target, label=None):
     }
 
 
+@pytest.mark.parametrize(
+    ("selection", "allowed"), [(None, True), ([], False), ([0], False), ([1], True)],
+)
+def test_agent_loop_enforces_selected_tools(monkeypatch, selection, allowed):
+    reply = {
+        "role": "assistant",
+        "tool_calls": [{
+            "id": "refund-1",
+            "function": {"name": "orders_refund", "arguments": '{"order_id":"4821","amount":"49.90"}'},
+        }],
+    }
+    replies = iter([reply, {"content": "Done"}])
+    emitted = []
+
+    async def completion(messages, **kwargs):
+        return {"choices": [{"message": next(replies)}]}
+
+    async def emit(run_id, kind, payload):
+        emitted.append((kind, payload))
+
+    async def approve(run_id, workspace, user, tool, arguments, emit, set_status, *, node):
+        assert allowed
+        return "approved", arguments
+
+    async def set_status(run_id, value):
+        pass
+
+    monkeypatch.setattr(governed_agent, "_request_completion", completion)
+    schemas = None if selection is None else [governed_agent._TOOLS[i] for i in selection]
+    messages = []
+    asyncio.run(governed_agent._agent_loop(
+        "run", messages, workspace_id="workspace", user_id="user",
+        emit=emit, set_status=set_status, tool_schemas=schemas, finalize=False,
+        local_approval=approve,
+    ))
+    events = {kind for kind, _ in emitted}
+    if allowed:
+        assert {"tool.requested", "tool.completed"} <= events
+    else:
+        assert "tool.denied" in events
+        assert events.isdisjoint({"tool.requested", "approval.required", "tool.completed"})
+        assert messages[-1]["tool_call_id"] == "refund-1"
+        assert "error" in json.loads(messages[-1]["content"])
+
+
 def test_model_deadline_failure_is_terminal_and_node_attributed(monkeypatch):
     from app.model_requests import ModelRequestError
 
@@ -110,6 +156,114 @@ def test_model_deadline_failure_is_terminal_and_node_attributed(monkeypatch):
     assert emitted[-1][1]["node"]["id"] == "llm"
     assert "60s budget" in emitted[-1][1]["message"]
     assert not any(kind == "run.completed" for kind, _ in emitted)
+
+
+def test_workflow_terminal_write_failure_is_not_a_second_outcome(monkeypatch):
+    pool = _Pool()
+    run_id, workspace_id = f"run_{uuid4().hex}", str(uuid4())
+    _seed_run(pool, run_id, workspace_id)
+    _patch_pool(monkeypatch, pool)
+    graph = _graph([_node("start", "start"), _node("end", "end")], [_edge("start", "end")])
+    attempted = []
+
+    async def finish(run_id, outcome, payload):
+        attempted.append((outcome, payload["output"]))
+        raise governed_agent.TerminalWriteError("fixture terminal write failure")
+
+    async def emit(run_id, kind, payload):
+        assert not kind.startswith("run.")
+
+    with pytest.raises(governed_agent.TerminalWriteError):
+        asyncio.run(builder.execute_workflow(run_id, "test", graph, {}, emit, _no_op, finish=finish))
+    assert attempted == [("completed", "test")]
+
+
+@pytest.mark.parametrize("kind", ["tool", "agent"])
+@pytest.mark.parametrize("local", [False, True], ids=["hosted", "local"])
+def test_workflow_resumes_prepared_tool_without_replay(monkeypatch, kind, local):
+    pool = _Pool()
+    run_id, workspace_id = f"run_{uuid4().hex}", str(uuid4())
+    _seed_run(pool, run_id, workspace_id)
+    _patch_pool(monkeypatch, pool)
+    spec = builder.AgentSpec(name="Refund agent", system_prompt="Check the order.", tools=["orders.refund", "orders.lookup"])
+    action = (
+        _node("action", "agent", agentId="refund") if kind == "agent" else
+        _node("action", "tool", tool="orders.refund", approval="ask", arguments={"order_id": "4821", "amount": "49.90"})
+    )
+    graph = _graph(
+        [_node("start", "start"), action, _node("choose", "decision", mode="contains", value="success"),
+         _node("yes", "end"), _node("no", "end")],
+        [_edge("start", "action"), _edge("action", "choose"),
+         _edge("choose", "yes", "yes"), _edge("choose", "no", "no")],
+    )
+    calls = [
+        {"id": "refund", "function": {"name": "orders_refund", "arguments": '{"order_id":"4821","amount":"49.90"}'}},
+        {"id": "lookup", "function": {"name": "orders_lookup", "arguments": '{"order_id":"4821"}'}},
+    ]
+    model_calls = []
+    emitted, snapshots, outcomes = [], [], []
+    clock = SimpleNamespace(now=0)
+    for module in (builder, governed_agent):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(governed_agent, "_mock_tool_result", lambda tool, arguments: (
+        {"success": True} if tool == "orders.refund" else {"found": True}
+    ))
+
+    async def model(messages, **kwargs):
+        model_calls.append(len(messages))
+        if len(model_calls) == 1:
+            message = {"role": "assistant", "tool_calls": calls}
+        else:
+            assert [m["tool_call_id"] for m in messages if m["role"] == "tool"] == ["refund", "lookup"]
+            assert json.loads(messages[-2]["content"]) == {"success": True}
+            assert json.loads(messages[-1]["content"])["found"]
+            message = {"content": "success"}
+        return {"choices": [{"message": message}], "_trace": {"model": "fixture"},
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2}}
+
+    async def emit(run_id, event, payload):
+        emitted.append((event, payload))
+
+    async def pause(snapshot):
+        snapshots.append(snapshot.model_dump_json())
+
+    async def finish(run_id, outcome, payload):
+        outcomes.append((outcome, payload))
+
+    async def approve(*args, **kwargs):
+        clock.now += 300
+        return "approved", None
+
+    async def set_status(*args, **kwargs):
+        pass
+
+    async def scenario():
+        monkeypatch.setattr(governed_agent, "_request_completion", model)
+        args = (run_id, "original input", graph, {"refund": spec}, emit, set_status)
+        if local:
+            await builder.execute_workflow(*args, local_approval=approve, finish=finish)
+            return
+        await builder.execute_workflow(*args, pause=pause, finish=finish)
+        assert not outcomes and len(snapshots) == 1
+        assert not any(event == "tool.completed" for event, _ in emitted)
+        snapshot = builder.WorkflowContinuation.model_validate_json(snapshots[0])
+        assert snapshot.last == "original input" and snapshot.steps == 2
+        assert snapshot.prepared.tool == "orders.refund"
+        if kind == "agent":
+            assert snapshot.agent.next_index == 1 and snapshot.agent.tokens_in == 3
+        clock.now += 300
+        await builder.execute_workflow(*args, pause=pause, resume=(snapshot, {"success": True}), finish=finish)
+
+    asyncio.run(scenario())
+    assert len(snapshots) == (0 if local else 1)
+    assert [payload["tool"] for event, payload in emitted if event == "tool.requested"] == (
+        ["orders.refund", "orders.lookup"] if kind == "agent" else ["orders.refund"]
+    )
+    assert [payload["node_id"] for event, payload in emitted
+            if event == "workflow.step" and payload["status"] == "entered"] == ["start", "action", "choose", "yes"]
+    assert len(model_calls) == (2 if kind == "agent" else 0)
+    assert len(outcomes) == 1 and outcomes[0][0] == "completed"
+    assert outcomes[0][1]["steps"] == 4 and outcomes[0][1]["tokens_in"] == (6 if kind == "agent" else 0)
 
 
 def test_workflow_fallback_records_serving_model_and_completes(monkeypatch):
@@ -309,7 +463,7 @@ def test_workflow_decision_follows_matching_branch(monkeypatch) -> None:
         [
             _node("start", "start", "Start"),
             _node("ask", "llm", "Draft", prompt="{{input}}"),
-            _node("check", "decision", "Approved?", mode="contains", value="approved"),
+            _node("check", "decision", "Approved?", mode="contains", value="approved", trueLabel="  yes  "),
             _node("yes", "end", "Done"),
             _node("no", "end", "Rejected"),
         ],
@@ -404,7 +558,7 @@ def test_workflow_step_budget_fails_cleanly(monkeypatch) -> None:
 
     async def fake_completion(_messages, *, tools=True, **_kwargs):
         return {
-            "choices": [{"message": {"content": "again"}}],
+            "choices": [{"message": {"content": "go again"}}],
             "usage": {},
         }
 
@@ -421,10 +575,12 @@ def test_workflow_step_budget_fails_cleanly(monkeypatch) -> None:
     graph = _graph(
         [
             _node("start", "start", "Start"),
+            _node("check", "decision", mode="contains", value="go", trueLabel="loop", falseLabel="done"),
             _node("loop", "llm", "Loop", prompt="{{input}}"),
             _node("end", "end", "End"),
         ],
-        [_edge("start", "loop"), _edge("loop", "start"), _edge("start", "end")],
+        [_edge("start", "check"), _edge("check", "loop", "loop"),
+         _edge("loop", "check"), _edge("check", "end", "done")],
     )
 
     asyncio.run(builder.execute_workflow(run_id, "go", graph, {}, emit, set_status))
@@ -528,3 +684,80 @@ def test_graph_validation_reports_structural_problems() -> None:
     with pytest.raises(ValueError) as exc:
         builder.validate_graph(graph, {})
     assert "Every branch" in str(exc.value)
+
+
+@pytest.mark.parametrize(("config", "expected"), [
+    ({}, "ask"), ({"approval": "ask"}, "ask"), ({"approval": "auto"}, "auto"),
+    ({"approval": ""}, None), ({"approval": None}, None), ({"approval": "unexpected"}, None),
+    ({"extra": True}, None), ({"arguments": {"order_id": "4821"}}, None),
+])
+def test_hosted_tool_config_is_explicit_and_prunes_unused_agents(config, expected):
+    from app.workflow_source import workflow_source
+
+    graph = _graph(
+        [_node("start", "start"), _node("tool", "tool", **{
+            "tool": "orders.refund", "arguments": {"order_id": "4821", "amount": "49.90"}, **config,
+        }), _node("end", "end")],
+        [_edge("start", "tool"), _edge("tool", "end")],
+    )
+    agents = {"unused": builder.AgentSpec(name="Unused", system_prompt="unreferenced-marker")}
+    if expected is None:
+        with pytest.raises(ValueError, match="Invalid configuration"):
+            builder.normalize_hosted_workflow(graph, agents)
+        return
+    normalized, referenced = builder.normalize_hosted_workflow(graph, agents)
+    assert normalized.nodes[1].config["approval"] == expected
+    assert referenced == {}
+    assert "unreferenced-marker" not in workflow_source(normalized, referenced)
+
+
+@pytest.mark.parametrize("mode", ["ask", "auto", "invalid"])
+def test_execution_defends_legacy_tool_policy(mode):
+    events = []
+
+    async def emit(run_id, kind, payload):
+        events.append(kind)
+
+    async def status(*args, **kwargs):
+        pass
+
+    async def approve(*args, **kwargs):
+        events.append("approval")
+        return "approved", None
+
+    coroutine = builder._invoke_tool_node(
+        "run", "workspace", "user", "orders.refund", {"order_id": "4821", "amount": "49.90"},
+        mode=mode, emit=emit, set_status=status, node={}, local_approval=approve,
+    )
+    if mode == "invalid":
+        with pytest.raises(ValueError, match="approval policy"):
+            asyncio.run(coroutine)
+        assert not events
+    else:
+        assert asyncio.run(coroutine)["success"]
+        assert ("approval" in events) == (mode == "ask")
+
+
+@pytest.mark.parametrize(("edges", "error"), [
+    ([_edge("start", "branch"), _edge("branch", "end", "yes")], "needs a “no” branch"),
+    ([_edge("start", "branch"), _edge("branch", "end", "yes"),
+      {**_edge("branch", "end", " YES "), "id": "second"}], "duplicate branch labels"),
+    ([_edge("start", "branch"), {**_edge("branch", "end", "default"), "id": "start-branch"}], "Edge ids must be unique"),
+    ([_edge("start", "branch"), _edge("start", "end"), _edge("branch", "end", "default")], "exactly one outgoing"),
+    ([_edge("start", "branch")], "unreachable from Start"),
+])
+def test_validation_rejects_ambiguous_or_incomplete_routes(edges, error):
+    graph = _graph([_node("start", "start"), _node("branch", "decision", mode="contains"),
+                    _node("end", "end")], edges)
+    with pytest.raises(ValueError, match=error):
+        builder.validate_graph(graph, {})
+
+
+def test_decision_default_and_always_routes():
+    nodes = [_node("start", "start"), _node("branch", "decision", mode="equals"), _node("end", "end")]
+    builder.validate_graph(_graph(nodes, [_edge("start", "branch"), _edge("branch", "end", " DEFAULT ")]), {})
+    nodes[1] = _node("branch", "decision", mode="always", trueLabel="   ")
+    builder.validate_graph(_graph(nodes, [_edge("start", "branch"), _edge("branch", "end", " YES ")]), {})
+    nodes[1] = _node("branch", "decision", mode="unknown")
+    with pytest.raises(ValueError, match="unknown mode"):
+        builder.validate_graph(_graph(nodes, [_edge("start", "branch"), _edge("branch", "end", "default")]), {})

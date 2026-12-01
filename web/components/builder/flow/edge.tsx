@@ -10,7 +10,7 @@ import { Plus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 export type BuilderEdgeData = {
-  onInsert?: (edgeId: string, clientX: number, clientY: number) => void;
+  onInsert?: (edgeId: string, opener: HTMLButtonElement) => void;
   onLabelChange?: (edgeId: string, label: string) => void;
   editable?: boolean;
 };
@@ -104,9 +104,10 @@ export function BuilderEdge({
               type="button"
               onClick={(event) => {
                 event.stopPropagation();
-                onInsert(id, event.clientX, event.clientY);
+                onInsert(id, event.currentTarget);
               }}
               aria-label="Insert a node on this edge"
+              aria-haspopup="menu"
               className="grid size-5 place-items-center rounded-[3px] border border-line bg-surface text-muted transition-colors hover:border-accent hover:text-accent-ink focus-visible:outline-2 focus-visible:outline-accent"
             >
               <Plus className="size-3" aria-hidden />

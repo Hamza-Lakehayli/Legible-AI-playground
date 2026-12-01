@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
   NODE_DESCRIPTIONS,
   NODE_LABELS,
@@ -9,6 +9,7 @@ import {
 import { KIND_META } from "./nodes";
 
 const INSERTABLE: NodeKind[] = ["agent", "llm", "tool", "decision", "end"];
+const LAST_ITEM = INSERTABLE.length - 1;
 
 /** The palette and the edge `+` menu are the same component. */
 export function NodePicker({
@@ -20,21 +21,48 @@ export function NodePicker({
   x: number;
   y: number;
   onPick: (kind: NodeKind) => void;
-  onClose: () => void;
+  onClose: (restoreFocus: boolean) => void;
 }) {
-  const firstItemRef = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const items = useRef<(HTMLButtonElement | null)[]>([]);
+  const [activeItem, setActiveItem] = useState(0);
 
   useEffect(() => {
-    firstItemRef.current?.focus();
+    items.current[0]?.focus();
   }, []);
 
   useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+    const onPointerDown = (event: PointerEvent) => {
+      if (!menu.current?.contains(event.target as Node)) onClose(false);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
   }, [onClose]);
+
+  function handleKey(event: KeyboardEvent<HTMLDivElement>) {
+    let next: number;
+    switch (event.key) {
+      case "ArrowDown": next = activeItem === LAST_ITEM ? 0 : activeItem + 1; break;
+      case "ArrowUp": next = activeItem === 0 ? LAST_ITEM : activeItem - 1; break;
+      case "Home": next = 0; break;
+      case "End": next = LAST_ITEM; break;
+      case "Escape":
+        event.preventDefault();
+        event.stopPropagation();
+        onClose(true);
+        return;
+      case "Tab":
+        // Let the browser tab from the restored trigger in either direction.
+        event.stopPropagation();
+        onClose(true);
+        return;
+      default:
+        return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    items.current[next]?.focus();
+  }
 
   const width = 264;
   const height = 316;
@@ -48,13 +76,14 @@ export function NodePicker({
   );
 
   return (
-    <div className="fixed inset-0 z-50" onMouseDown={onClose}>
+    <div className="pointer-events-none fixed inset-0 z-50">
       <div
+        ref={menu}
         role="menu"
         aria-label="Choose a node"
-        className="absolute w-64 rounded-panel border border-line bg-surface p-1"
+        className="pointer-events-auto absolute w-64 rounded-panel border border-line bg-surface p-1"
         style={{ left, top }}
-        onMouseDown={(event) => event.stopPropagation()}
+        onKeyDown={handleKey}
       >
         <p className="px-2 py-1.5 font-mono text-[10px] text-muted uppercase">
           Insert node
@@ -64,9 +93,11 @@ export function NodePicker({
           return (
             <button
               key={kind}
-              ref={index === 0 ? firstItemRef : undefined}
+              ref={(item) => { items.current[index] = item; }}
               type="button"
               role="menuitem"
+              tabIndex={activeItem === index ? 0 : -1}
+              onFocus={() => setActiveItem(index)}
               onClick={() => onPick(kind)}
               className="flex w-full items-start gap-2 rounded-[4px] px-2 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-accent"
             >

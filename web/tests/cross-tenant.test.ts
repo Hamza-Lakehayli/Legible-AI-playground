@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { getDb } from "@/lib/db";
+import { env } from "@/lib/env";
 import { runs as runtimeRuns } from "@/lib/db/runtime-read";
 import { users, workspaces } from "@/lib/db/schema";
 import { getRun, listRuns } from "@/lib/data/runs";
@@ -12,9 +13,15 @@ import { getRun, listRuns } from "@/lib/data/runs";
  * one run; workspace B must never see A's run by guessing its id.
  */
 describe("tenant isolation", () => {
+  if (env.DATABASE_URL && new URL(env.DATABASE_URL).pathname !== "/legible_test") {
+    throw new Error("Tenant isolation tests require a disposable database named legible_test");
+  }
   const db = getDb();
 
   if (!db) {
+    if (process.env.REQUIRE_TEST_DATABASE === "1") {
+      throw new Error("DATABASE_URL is required for the tenant isolation tests");
+    }
     it.skip("requires DATABASE_URL", () => {});
     return;
   }
