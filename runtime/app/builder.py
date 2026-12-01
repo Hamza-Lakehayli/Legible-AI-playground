@@ -79,6 +79,69 @@ class WorkflowGraph(BaseModel):
     edges: list[GraphEdge] = Field(default_factory=list, max_length=80)
 
 
+class _NodeConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _AgentConfig(_NodeConfig):
+    agentId: str = Field(min_length=1, max_length=64)
+    input: str = Field(default="", max_length=4000)
+
+
+class _LlmConfig(_NodeConfig):
+    prompt: str = Field(min_length=1, max_length=4000)
+
+
+class _ToolConfig(_NodeConfig):
+    tool: Literal["orders.lookup", "orders.refund"]
+    arguments: dict[str, Any]
+    approval: Literal["ask", "auto"] = "ask"
+
+
+class _DecisionConfig(_NodeConfig):
+    mode: Literal["always", "contains", "equals"] = "always"
+    value: str = Field(default="", max_length=400)
+    trueLabel: str = Field(default="yes", max_length=40)
+    falseLabel: str = Field(default="no", max_length=40)
+
+
+_HOSTED_CONFIGS = {
+    "start": _NodeConfig, "end": _NodeConfig, "agent": _AgentConfig,
+    "llm": _LlmConfig, "tool": _ToolConfig, "decision": _DecisionConfig,
+}
+
+
+def validate_hosted_agent(spec: AgentSpec) -> None:
+    if len(spec.tools) > len(TOOL_IDS) or len(set(spec.tools)) != len(spec.tools):
+        raise ValueError("Agent tools must be distinct.")
+
+
+def normalize_hosted_workflow(
+    graph: WorkflowGraph, agents: dict[str, AgentSpec],
+) -> tuple[WorkflowGraph, dict[str, AgentSpec]]:
+    if len(agents) > 40 or any(not 1 <= len(key) <= 64 for key in agents):
+        raise ValueError("A workflow accepts up to 40 agent specs with IDs of 1 to 64 characters.")
+    for spec in agents.values():
+        validate_hosted_agent(spec)
+
+    nodes, referenced = [], {}
+    for node in graph.nodes:
+        try:
+            config = _HOSTED_CONFIGS[node.type].model_validate(node.config).model_dump(exclude_unset=True)
+            if node.type == "agent" and config["agentId"] in agents:
+                referenced[config["agentId"]] = agents[config["agentId"]]
+            if node.type == "tool":
+                config["approval"] = config.get("approval", "ask")
+                config["arguments"] = validate_tool_arguments(config["tool"], config["arguments"])
+        except ValueError as exc:
+            raise ValueError(f"Invalid configuration for node “{node.label or node.id}”.") from exc
+        nodes.append(node.model_copy(update={"config": config}))
+
+    normalized = graph.model_copy(update={"nodes": nodes})
+    validate_graph(normalized, referenced)
+    return normalized, referenced
+
+
 class PreparedTool(BaseModel):
     tool: Literal["orders.lookup", "orders.refund"]
     arguments: dict[str, Any]
@@ -423,7 +486,7 @@ async def execute_workflow(
                     if not isinstance(arguments, dict):
                         raise ValueError("Tool arguments must be a JSON object.")
                     arguments = validate_tool_arguments(tool, arguments)
-                    mode = str(node.config.get("approval") or "ask")
+                    mode = node.config.get("approval", "ask")
                     result = await _invoke_tool_node(
                         run_id, workspace_id, user_id, tool, arguments,
                         mode=mode, emit=emit, set_status=set_status, node=ref,
@@ -518,6 +581,8 @@ async def _invoke_tool_node(
     local_approval=None,
     pause=None,
 ) -> dict:
+    if mode not in ("ask", "auto"):
+        raise ValueError("A tool node approval policy must be 'ask' or 'auto'.")
     risk = "high" if tool == "orders.refund" else "low"
     policy = "ask" if mode == "ask" else "allow"
     return await _invoke_tool(

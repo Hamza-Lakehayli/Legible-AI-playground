@@ -24,7 +24,9 @@ from .builder import (
     WorkflowGraph,
     execute_agent_spec,
     execute_workflow,
+    normalize_hosted_workflow,
     validate_graph,
+    validate_hosted_agent,
 )
 from .config import get_settings
 from .db import get_pool
@@ -687,13 +689,15 @@ async def start_run(request: Request) -> dict:
                     if existing["request_digest"] != digest:
                         raise HTTPException(409, "Request ID already belongs to a different run request")
                     return {"run_id": existing["id"], "status": existing["status"]}
-            if body.kind == "workflow":
-                if body.graph is None:
-                    raise HTTPException(422, "a workflow run needs a graph")
-                try:
-                    validate_graph(body.graph, body.agents)
-                except ValueError as exc:
-                    raise HTTPException(422, str(exc)) from exc
+            try:
+                if body.spec is not None:
+                    validate_hosted_agent(body.spec)
+                if body.kind == "workflow":
+                    if body.graph is None:
+                        raise ValueError("a workflow run needs a graph")
+                    body.graph, body.agents = normalize_hosted_workflow(body.graph, body.agents)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
             await _reserve_admission(
                 conn, claims["ws"], daily_limit, settings.max_active_runs, settings.max_active_runs_per_workspace,
             )

@@ -668,6 +668,58 @@ def test_graph_validation_reports_structural_problems() -> None:
     assert "Every branch" in str(exc.value)
 
 
+@pytest.mark.parametrize(("config", "expected"), [
+    ({}, "ask"), ({"approval": "ask"}, "ask"), ({"approval": "auto"}, "auto"),
+    ({"approval": ""}, None), ({"approval": None}, None), ({"approval": "unexpected"}, None),
+    ({"extra": True}, None), ({"arguments": {"order_id": "4821"}}, None),
+])
+def test_hosted_tool_config_is_explicit_and_prunes_unused_agents(config, expected):
+    from app.workflow_source import workflow_source
+
+    graph = _graph(
+        [_node("start", "start"), _node("tool", "tool", **{
+            "tool": "orders.refund", "arguments": {"order_id": "4821", "amount": "49.90"}, **config,
+        }), _node("end", "end")],
+        [_edge("start", "tool"), _edge("tool", "end")],
+    )
+    agents = {"unused": builder.AgentSpec(name="Unused", system_prompt="unreferenced-marker")}
+    if expected is None:
+        with pytest.raises(ValueError, match="Invalid configuration"):
+            builder.normalize_hosted_workflow(graph, agents)
+        return
+    normalized, referenced = builder.normalize_hosted_workflow(graph, agents)
+    assert normalized.nodes[1].config["approval"] == expected
+    assert referenced == {}
+    assert "unreferenced-marker" not in workflow_source(normalized, referenced)
+
+
+@pytest.mark.parametrize("mode", ["ask", "auto", "invalid"])
+def test_execution_defends_legacy_tool_policy(mode):
+    events = []
+
+    async def emit(run_id, kind, payload):
+        events.append(kind)
+
+    async def status(*args, **kwargs):
+        pass
+
+    async def approve(*args, **kwargs):
+        events.append("approval")
+        return "approved", None
+
+    coroutine = builder._invoke_tool_node(
+        "run", "workspace", "user", "orders.refund", {"order_id": "4821", "amount": "49.90"},
+        mode=mode, emit=emit, set_status=status, node={}, local_approval=approve,
+    )
+    if mode == "invalid":
+        with pytest.raises(ValueError, match="approval policy"):
+            asyncio.run(coroutine)
+        assert not events
+    else:
+        assert asyncio.run(coroutine)["success"]
+        assert ("approval" in events) == (mode == "ask")
+
+
 @pytest.mark.parametrize(("edges", "error"), [
     ([_edge("start", "branch"), _edge("branch", "end", "yes")], "needs a “no” branch"),
     ([_edge("start", "branch"), _edge("branch", "end", "yes"),
