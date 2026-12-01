@@ -77,6 +77,19 @@ def test_run_admission_transactions(monkeypatch, case):
                     assert first.json() == second.json()
                     assert await counts() == (1, 1)
                     assert dispatched == [first.json()["run_id"]]
+                    path = f"/run-requests/{request_id}"
+                    headers = {"fixture-workspace": str(workspace)}
+                    for _ in range(2):
+                        found = await client.get(path, headers=headers)
+                        assert found.status_code == 200 and found.json() == first.json()
+                        assert found.headers["Cache-Control"] == "private, no-store"
+                    denied = await client.get(path, headers={**headers, "fixture-user": str(uuid4())})
+                    assert denied.status_code == 404
+                    assert (await client.get(path, headers={"fixture-workspace": str(workspaces[1])})).status_code == 404
+                    assert await counts() == (1, 1)
+                    assert await pool.fetchval(
+                        "SELECT count(*) FROM runtime.run_events WHERE run_id = $1", first.json()["run_id"]
+                    ) == 1
                     conflict = await start(workspace, request_id=request_id, input="another request")
                     assert conflict.status_code == 409 and await counts() == (1, 1)
                     other = await start(workspace, request_id=request_id, actor=uuid4())

@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 from asyncpg import Pool
 from fastapi import APIRouter, HTTPException, Request, status
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .auth import verify_token
@@ -669,6 +669,22 @@ async def start_run(request: Request) -> dict:
     else:
         _schedule_worker(_run_worker, run_id, body.input, owner)
     return {"run_id": run_id, "status": "queued"}
+
+
+@router.get("/run-requests/{request_id}")
+async def run_request(request_id: UUID, request: Request) -> JSONResponse:
+    claims = _claims_from_request(request)
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """SELECT id, status FROM runtime.runs
+               WHERE workspace_id = $1::uuid AND user_id = $2::uuid AND request_id = $3""",
+            claims["ws"], claims["sub"], request_id,
+        )
+    headers = {"Cache-Control": "private, no-store"}
+    if row is None:
+        raise HTTPException(404, "run request not found", headers=headers)
+    return JSONResponse({"run_id": row["id"], "status": row["status"]}, headers=headers)
 
 
 @router.get("/runs/{run_id}/source", response_class=PlainTextResponse)
