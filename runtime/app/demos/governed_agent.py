@@ -204,6 +204,8 @@ async def _request_completion(
         "max_tokens": 700,
         "temperature": 0.2,
     }
+    if model:
+        body["node_model"] = model
     if tools:
         body["tools"] = tool_schemas if tool_schemas is not None else _TOOLS
         body["tool_choice"] = "auto"

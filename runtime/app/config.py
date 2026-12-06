@@ -24,6 +24,13 @@ class Settings(BaseSettings):
     hosted_run_budget_microusd: int = Field(default=0, ge=0)
     hosted_workspace_month_budget_microusd: int = Field(default=0, ge=0)
     hosted_global_month_budget_microusd: int = Field(default=0, ge=0)
+    provider_routes: list[dict] = Field(default_factory=list)
+    hosted_provider_keys: dict[str, str] = Field(default_factory=dict, repr=False)
+    legacy_inference_enabled: bool = False
+    byok_enabled: bool = False
+    byok_daily_limit: int = Field(default=30, ge=1, le=300)
+    byok_keyring: dict[str, str] = Field(default_factory=dict, repr=False)
+    byok_key_version: str = "v1"
 
     redis_url: str | None = None
     allowed_origin: str = "http://localhost:3000"

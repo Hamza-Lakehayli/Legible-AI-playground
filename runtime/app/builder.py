@@ -14,7 +14,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
 from .guardrails import GuardrailBlocked, current_guardrails
-from .model_requests import HostedBudgetError, ModelRequestCancelled
+from .model_requests import HostedBudgetError, ModelRequestCancelled, ProviderUnavailable
 
 from .demos.governed_agent import (
     _TOOLS,
@@ -92,6 +92,7 @@ class _AgentConfig(_NodeConfig):
 
 class _LlmConfig(_NodeConfig):
     prompt: str = Field(min_length=1, max_length=4000)
+    model: str | None = Field(default=None, max_length=120)
 
 
 class _ToolConfig(_NodeConfig):
@@ -483,8 +484,9 @@ async def execute_workflow(
             elif node.type == "llm":
                 prompt = _render_template(str(node.config.get("prompt") or ""), state)
                 model_started = time.monotonic()
+                model = node.config.get("model")
                 result = await _request_completion(
-                    [{"role": "user", "content": prompt}], tools=False
+                    [{"role": "user", "content": prompt}], tools=False, **({"model": model} if model else {}),
                 )
                 account_model_wait(time.monotonic() - model_started)
                 if result.get("_trace"):
@@ -553,6 +555,9 @@ async def execute_workflow(
                       emit, set_status, finish)
     except HostedBudgetError as exc:
         await _finish(run_id, "failed", {"code": "hosted_budget", "message": str(exc)},
+                      emit, set_status, finish)
+    except ProviderUnavailable as exc:
+        await _finish(run_id, "failed", {"code": "provider_unavailable", "message": str(exc)},
                       emit, set_status, finish)
     except ModelRequestCancelled:
         await _finish(run_id, "cancelled", {

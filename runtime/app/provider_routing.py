@@ -1,0 +1,174 @@
+"""Pin admitted selections and revalidate eligibility and key generation at dispatch."""
+
+from contextvars import ContextVar
+from dataclasses import dataclass
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from .config import get_settings
+from .hosted_budget import reserve_attempt
+from .model_requests import DispatchTarget, ProviderUnavailable
+from .provider_connections import CredentialScope, active_connection, decrypt_key
+from .providers import Funding, Provider, Route, adapter_for, approved_routes
+
+
+class ModelSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    provider_id: Provider | None = None
+    model_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:/-]{1,120}$")
+    connection_id: UUID | None = None
+
+
+class PinnedRoute(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    provider_id: Provider
+    model_id: str
+    revision: str
+    upstream: str | None
+    serving_name: str | None
+    max_input_tokens: int
+    max_output_tokens: int
+
+    @classmethod
+    def from_route(cls, route: Route):
+        return cls(**{key: getattr(route, key) for key in cls.model_fields})
+
+
+class RunInference(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    mode: Funding
+    routes: list[PinnedRoute] = Field(min_length=1, max_length=2)
+    connection: UUID | None = None
+    generation: int | None = None
+    overrides: list[PinnedRoute] = Field(default_factory=list, max_length=40)
+
+    def public(self):
+        return {"funding_mode": self.mode, "routes": [
+            {"provider_id": route.provider_id, "model_id": route.model_id, "revision": route.revision,
+             "upstream": route.serving_name, "protocol": "openai_chat"} for route in self.routes
+        ], "model_overrides": [
+            {"provider_id": route.provider_id, "model_id": route.model_id} for route in self.overrides
+        ]}
+
+
+inference_binding: ContextVar[RunInference | None] = ContextVar("inference_binding", default=None)
+
+
+async def pin_selection(conn, settings, claims, mode: Funding, selection, *, tools: bool, overrides=()):
+    modes = claims.get("funding_modes")
+    if mode == "byok" and (not getattr(settings, "byok_enabled", False) or not isinstance(modes, list) or
+                           "byok" not in modes or any(value not in ("byok", "hosted_free") for value in modes)):
+        raise ProviderUnavailable("BYOK is unavailable for this workspace.")
+    available = [r for r in approved_routes(settings, mode) if r.supports_tools or not tools]
+    if mode == "hosted_free":
+        available = [r for r in available if settings.hosted_provider_keys.get(r.provider_id)]
+    if selection and (selection.provider_id is None or selection.model_id is None):
+        raise ProviderUnavailable("Choose a provider and a supported model.")
+    permitted = {route.key: route for route in available}
+    if selection:
+        available = [r for r in available if r.provider_id == selection.provider_id and r.model_id == selection.model_id]
+    if not available:
+        raise ProviderUnavailable("No approved model supports this workflow and funding mode.")
+    overrides = list(dict.fromkeys(overrides))
+    if overrides and (not selection or len(overrides) > 40 or any(
+        key not in permitted or permitted[key].provider_id != selection.provider_id for key in overrides
+    )):
+        raise ProviderUnavailable("Confirm an explicit workflow model and rebind older model preferences to that provider.")
+    extra = [PinnedRoute.from_route(permitted[key]) for key in overrides if key != available[0].key]
+    if mode == "byok":
+        if not selection or selection.connection_id is None:
+            raise ProviderUnavailable("Choose an active connection before starting a BYOK run.")
+        row = await active_connection(conn, claims["ws"], claims["sub"], selection.connection_id, selection.provider_id)
+        return RunInference(mode=mode, routes=[PinnedRoute.from_route(available[0])],
+                            connection=row["id"], generation=row["generation"], overrides=extra)
+    if selection and selection.connection_id is not None:
+        raise ProviderUnavailable("Legible-funded runs do not accept a user connection.")
+    # Hosted Auto can change between stateless compatible Wave A chat routes.
+    # Explicit selection and BYOK always pin just one route.
+    return RunInference(mode=mode, routes=[PinnedRoute.from_route(r) for r in available[:1 if selection else 2]],
+                        overrides=extra)
+
+
+@dataclass(frozen=True)
+class BYOKAttempt:
+    pool: object
+    id: UUID
+    input_ceiling: int
+    output_ceiling: int
+
+    async def settle(self, usage):
+        if not isinstance(usage, dict):
+            return
+        counts = tuple(value if type(value) is int and 0 <= value <= 2**31 - 1 else None
+                       for value in (usage.get("prompt_tokens"), usage.get("completion_tokens")))
+        overflow = any(type(value) is int and value > bound for value, bound in zip(
+            (usage.get("prompt_tokens"), usage.get("completion_tokens")), (self.input_ceiling, self.output_ceiling),
+        ))
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE runtime.byok_model_attempts SET input_tokens=$2,output_tokens=$3,outcome=$4
+                   WHERE id=$1 AND outcome='usage_unknown'""",
+                self.id, *counts, "limit_exceeded" if overflow else "reported" if None not in counts else "usage_unknown",
+            )
+        if overflow:
+            raise ProviderUnavailable("This provider reported usage beyond the approved model limits.")
+
+
+def dispatch_targets(pool, run_id, owner, binding: RunInference):
+    settings = get_settings()
+    configured = {route.key: route for route in approved_routes(settings, binding.mode)}
+    targets = []
+    for index, pinned in enumerate(binding.routes + binding.overrides):
+        override = index >= len(binding.routes)
+        route = configured.get(f"{pinned.provider_id}:{pinned.model_id}")
+        if route is not None and PinnedRoute.from_route(route) != pinned:
+            route = None
+        if route is None:
+            # Never turn a disabled explicit/pinned primary into a different route.
+            if index == 0:
+                return ()
+            continue
+        targets.append(DispatchTarget(
+            route.model_id, adapter_for(route), route.max_input_tokens, route.max_output_tokens,
+            _authority(pool, run_id, owner, binding, route), override=override,
+        ))
+    return tuple(targets)
+
+
+def _authority(pool, run_id, owner, binding, route):
+    async def authorize(max_tokens):
+        settings = get_settings()
+        if route not in approved_routes(settings, binding.mode):
+            raise ProviderUnavailable("The pinned provider route is unavailable.")
+        if binding.mode == "hosted_free":
+            secret = settings.hosted_provider_keys.get(route.provider_id)
+            if not secret:
+                raise ProviderUnavailable("The Legible model connection is unavailable.")
+            hold = await reserve_attempt(pool, settings, run_id, owner, route.model_id, max_tokens, route=route)
+            return secret, hold
+        if not settings.byok_enabled or binding.connection is None or binding.generation is None:
+            raise ProviderUnavailable("The pinned BYOK connection is unavailable.")
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                run = await conn.fetchrow(
+                    """SELECT workspace_id,user_id FROM runtime.runs WHERE id=$1 AND worker_id=$2
+                       AND lease_until>clock_timestamp() AND status='running' FOR UPDATE""", run_id, owner,
+                )
+                if run is None:
+                    raise ProviderUnavailable("The run no longer owns permission to call the model.")
+                ws, actor = str(run["workspace_id"]), str(run["user_id"])
+                row = await active_connection(conn, ws, actor, binding.connection, route.provider_id, binding.generation)
+                if await conn.fetchval("SELECT count(*) FROM runtime.byok_model_attempts WHERE run_id=$1", run_id) >= 64:
+                    raise ProviderUnavailable("This run reached its BYOK model-call limit.")
+                scope = CredentialScope(ws, actor, route.provider_id, str(binding.connection), binding.generation)
+                secret = decrypt_key(settings, scope, row)
+                attempt = uuid4()
+                await conn.execute(
+                    """INSERT INTO runtime.byok_model_attempts (id,run_id,provider_id,model_id,revision,reserved_tokens)
+                       VALUES ($1,$2,$3,$4,$5,$6)""",
+                    attempt, run_id, route.provider_id, route.model_id, route.revision,
+                    route.max_input_tokens + route.max_output_tokens,
+                )
+        return secret, BYOKAttempt(pool, attempt, route.max_input_tokens, route.max_output_tokens)
+    return authorize

@@ -1,0 +1,268 @@
+import asyncio
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import asyncpg
+import httpx
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from app import main, model_requests, provider_connections, provider_routing, runs
+from app.config import Settings
+from app.demos import governed_agent
+from app.hosted_budget import reserve_attempt
+from app.provider_connections import CredentialScope, decrypt_key, encrypt_key
+from app.providers import Route, adapter_for, approved_routes
+from tests.test_runs import _async_value, _auth, _b64, _no_op, _token
+
+
+CANARY = "synthetic-user-provider-key-NOT-REAL"
+
+
+def fixture_route(provider="openai", model="fixture-chat", **overrides):
+    return dict(provider_id=provider, model_id=model, modes=["byok", "hosted_free"], status="approved",
+                revision="fixture-a", expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+                disclosure="Synthetic fixture", supports_tools=True, max_input_tokens=8192, max_output_tokens=1000,
+                tariff="verified_zero", no_billable_overflow=True, quota_scope="fixture-account",
+                requests_per_minute=10, tokens_per_minute=1_000_000, requests_per_day=10,
+                tokens_per_day=1_000_000, **overrides)
+
+
+def test_gateway_is_pinned_and_unknown_or_expired_routes_stay_disabled():
+    route = Route.model_validate(fixture_route("openrouter", "openai/fixture", upstream="openai", serving_name="OpenAI"))
+    adapter = adapter_for(route)
+    payload = adapter.payload({"model": route.model_id, "messages": [], "max_tokens": 75})
+    assert payload["provider"] == {"only": ["openai"], "allow_fallbacks": False,
+                                   "require_parameters": True, "data_collection": "deny"}
+    assert payload["max_completion_tokens"] == 75
+    adapter.validate_identity({"model": route.model_id, "provider": "OpenAI"}, route.model_id)
+    with pytest.raises(ValueError, match="gateway upstream"):
+        adapter.validate_identity({"model": route.model_id, "provider": "unlisted"}, route.model_id)
+    for invalid in [
+        {"tariff": "unknown"}, {"no_billable_overflow": False}, {"status": "disabled"},
+        {"expires_at": datetime.now(timezone.utc) - timedelta(seconds=1)},
+    ]:
+        assert not approved_routes(Settings(provider_routes=[{**fixture_route(), **invalid}]), "hosted_free")
+    assert not approved_routes(Settings(provider_routes=[fixture_route(), fixture_route()]), "byok")
+
+
+def test_ciphertext_is_bound_to_generation_and_workspace_with_key_rotation():
+    scope = CredentialScope(str(uuid4()), str(uuid4()), "openai", str(uuid4()), 1)
+    settings = Settings(byok_keyring={"v1": "1a" * 32, "v2": "2b" * 32})
+    cipher, nonce, version = encrypt_key(settings, scope, CANARY)
+    row = {"ciphertext": cipher, "nonce": nonce, "key_version": version}
+    assert CANARY.encode() not in cipher
+    assert encrypt_key(settings, scope, CANARY)[1] != nonce
+    assert decrypt_key(settings.model_copy(update={"byok_key_version": "v2"}), scope, row) == CANARY
+    for foreign in [CredentialScope(str(uuid4()), scope.owner, scope.provider, scope.connection, 1),
+                    CredentialScope(scope.workspace, scope.owner, scope.provider, scope.connection, 2)]:
+        with pytest.raises(model_requests.ProviderUnavailable):
+            decrypt_key(settings, foreign, row)
+
+
+def test_verified_zero_still_reserves_shared_provider_capacity():
+    url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("A disposable legible_test database is required")
+    assert urlsplit(url).path == "/legible_test"
+
+    async def scenario():
+        pool = await asyncpg.create_pool(url, min_size=1, max_size=3)
+        owner, workspace, actor = uuid4(), uuid4(), uuid4()
+        run_ids = [f"zero_fixture_{uuid4().hex}" for _ in range(2)]
+        config = {**fixture_route("groq", "fixture-free"), "quota_scope": f"fixture-{uuid4().hex}", "requests_per_day": 1}
+        route = Route.model_validate(config)
+        settings = Settings()
+        try:
+            for run in run_ids:
+                await pool.execute(
+                    """INSERT INTO runtime.runs(id,workspace_id,user_id,demo,status,worker_id,lease_until)
+                       VALUES($1,$2,$3,'governed-agent','running',$4,clock_timestamp()+interval '5 minutes')""",
+                    run, workspace, actor, owner,
+                )
+            with pytest.raises(model_requests.HostedBudgetError):
+                await reserve_attempt(pool, settings, run_ids[0], owner, route.model_id, 700,
+                                      route=route.model_copy(update={"tariff": "unknown"}))
+            result = await asyncio.gather(*(reserve_attempt(
+                pool, settings, run, owner, route.model_id, 700, route=route,
+            ) for run in run_ids), return_exceptions=True)
+            assert sum(isinstance(value, model_requests.ProviderCapacityUnavailable) for value in result) == 1
+            await next(value for value in result if not isinstance(value, Exception)).settle(None)
+            with pytest.raises(model_requests.ProviderCapacityUnavailable):
+                await reserve_attempt(pool, settings, run_ids[0], owner, route.model_id, 700, route=route)
+            rows = await pool.fetch(
+                """SELECT m.reserved_microusd,q.reserved_tokens,q.settled_tokens
+                   FROM runtime.hosted_model_attempts m JOIN runtime.provider_quota_reservations q ON q.attempt_id=m.id
+                   WHERE m.workspace_id=$1""", workspace,
+            )
+            assert [tuple(row) for row in rows] == [(0, 9192, None)]
+        finally:
+            await pool.execute(
+                """DELETE FROM runtime.provider_quota_reservations WHERE attempt_id IN
+                   (SELECT id FROM runtime.hosted_model_attempts WHERE workspace_id=$1)""", workspace,
+            )
+            await pool.execute("DELETE FROM runtime.hosted_model_attempts WHERE workspace_id=$1", workspace)
+            await pool.execute("DELETE FROM runtime.runs WHERE workspace_id=$1", workspace)
+            await pool.close()
+
+    asyncio.run(scenario())
+
+
+def test_funding_ledgers_and_vault_stay_separate_on_real_database(monkeypatch):
+    url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("A disposable legible_test database is required")
+    assert urlsplit(url).path == "/legible_test"
+
+    async def scenario():
+        pool = await asyncpg.create_pool(url, min_size=1, max_size=6)
+        workspace, actor, outsider = (str(uuid4()) for _ in range(3))
+        key = Ed25519PrivateKey.generate()
+        settings = Settings(
+            runtime_token_public_key=_b64(key.public_key().public_bytes_raw()),
+            byok_enabled=True, byok_daily_limit=2, byok_keyring={"v1": "ab" * 32},
+            provider_routes=[fixture_route(), fixture_route("groq", "fixture-groq")],
+            hosted_provider_keys={"groq": "synthetic-platform-key"},
+        )
+        for module in (main, runs, governed_agent):
+            if hasattr(module, "get_pool"):
+                monkeypatch.setattr(module, "get_pool", lambda: _async_value(pool))
+        monkeypatch.setattr(main, "close_pool", _no_op)
+        for module in (runs, model_requests, provider_routing, provider_connections, governed_agent):
+            monkeypatch.setattr(module, "get_settings", lambda: settings)
+        client_class = httpx.AsyncClient
+        calls = []
+        switches = await pool.fetchrow("SELECT accepting,billing_safe FROM runtime.admission_control")
+
+        async def provider(request):
+            calls.append((request.url.host, request.headers["Authorization"]))
+            model = json.loads(request.content)["model"]
+            return httpx.Response(200, json={
+                "model": model, "choices": [{"message": {"content": "Synthetic provider reply"}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 5},
+            })
+
+        monkeypatch.setattr(model_requests.httpx, "AsyncClient",
+                            lambda **kwargs: client_class(transport=httpx.MockTransport(provider), **kwargs))
+
+        def signed(purpose="run", ws=workspace, who=actor, **claims):
+            now = int(time.time())
+            return _auth(_token(key, ws, sub=who, purpose=purpose, aud="legible-runtime", iat=now,
+                                exp=now + 30, funding_modes=["hosted_free", "byok"], **claims))
+
+        start_graph = {"nodes": [{"id": "s", "type": "start"},
+                                 {"id": "m", "type": "llm", "config": {"prompt": "{{input}}"}},
+                                 {"id": "e", "type": "end"}],
+                       "edges": [{"id": "a", "source": "s", "target": "m"}, {"id": "b", "source": "m", "target": "e"}]}
+        run_body = {"kind": "workflow", "input": "Synthetic work", "graph": start_graph}
+
+        async def terminal(client, run_id):
+            result = await client.get(f"/runs/{run_id}/events", headers=signed(), timeout=6)
+            assert result.status_code == 200
+            return result.text
+
+        try:
+            async with client_class(transport=httpx.ASGITransport(app=main.app), base_url="http://runtime") as client:
+                assert (await client.post("/provider-connections", headers=signed(),
+                                          json={"api_key": CANARY})).status_code == 403
+                grant = signed("providers:save", provider="openai")
+                saved = await client.post("/provider-connections", headers=grant, json={"api_key": CANARY})
+                assert saved.status_code == 200 and CANARY not in saved.text
+                connection = saved.json()["id"]
+                assert (await client.post("/provider-connections", headers=grant, json={"api_key": CANARY})).status_code == 409
+                foreign_list = await client.get("/provider-connections", headers=signed("providers:list", who=outsider))
+                assert foreign_list.json() == {"connections": []}
+                selection = {"provider_id": "openai", "model_id": "fixture-chat", "connection_id": connection}
+                request = {**run_body, "funding_mode": "byok", "model_selection": selection, "request_id": str(uuid4())}
+                foreign = await client.post("/runs", headers=signed(who=outsider), json=request)
+                assert foreign.status_code == 422
+                started = await client.post("/runs", headers=signed(), json=request)
+                assert started.status_code == 201, started.text
+                trace = await terminal(client, started.json()["run_id"])
+                assert "run.completed" in trace and "byok" in trace and CANARY not in trace
+                assert (await client.post("/runs", headers=signed(), json={
+                    **request, "funding_mode": "hosted_free",
+                })).status_code == 409
+                assert await pool.fetchval("SELECT sum(runs) FROM runtime.usage_daily WHERE workspace_id=$1::uuid", workspace) is None
+                assert await pool.fetchval("SELECT sum(runs) FROM runtime.byok_usage_daily WHERE workspace_id=$1::uuid", workspace) == 1
+                assert await pool.fetchval("SELECT count(*) FROM runtime.hosted_model_attempts WHERE workspace_id=$1::uuid", workspace) == 0
+                hosted = await client.post("/runs", headers=signed(), json={**run_body, "funding_mode": "hosted_free",
+                    "model_selection": {"provider_id": "groq", "model_id": "fixture-groq"}})
+                assert hosted.status_code == 201, hosted.text
+                assert "run.completed" in await terminal(client, hosted.json()["run_id"])
+                assert calls == [("api.openai.com", "Bearer " + CANARY), ("api.groq.com", "Bearer synthetic-platform-key")]
+                assert tuple(await pool.fetchrow(
+                    """SELECT tariff,reserved_microusd,settled_microusd FROM runtime.hosted_model_attempts
+                       WHERE workspace_id=$1::uuid""", workspace,
+                )) == ("verified_zero", 0, 0)
+                # Hosted-only pause must not disallow the second BYOK admission,
+                # and revocation must still be enforced after an approval restart.
+                await pool.execute("UPDATE runtime.admission_control SET billing_safe=false")
+                assert (await client.post("/runs", headers=signed(), json={**run_body,
+                    "funding_mode": "hosted_free"})).status_code == 503
+                guarded = {
+                    **request, "request_id": str(uuid4()), "graph": {
+                        "nodes": [start_graph["nodes"][0], start_graph["nodes"][1],
+                                  {"id": "refund", "type": "tool", "config": {
+                                      "tool": "orders.refund", "approval": "ask",
+                                      "arguments": {"order_id": "4821", "amount": "49.90"},
+                                  }}, {"id": "after", "type": "llm", "config": {"prompt": "Summarize."}},
+                                  start_graph["nodes"][2]],
+                        "edges": [{"id": str(i), "source": source, "target": target}
+                                  for i, (source, target) in enumerate(zip(
+                                      ["s", "m", "refund", "after"], ["m", "refund", "after", "e"],
+                                  ))],
+                    },
+                }
+                pending_id = None
+                async with main.lifespan(main.app):
+                    second = await client.post("/runs", headers=signed(), json=guarded)
+                    assert second.status_code == 201, second.text
+                    paused = second.json()["run_id"]
+                    async with asyncio.timeout(5):
+                        while not pending_id:
+                            pending_id = await pool.fetchval(
+                                "SELECT id FROM runtime.approvals WHERE run_id=$1 AND status='pending'", paused,
+                            )
+                            await asyncio.sleep(0.01)
+                    over_quota = await client.post("/runs", headers=signed(), json={**request, "request_id": str(uuid4())})
+                    assert over_quota.status_code == 429
+                    assert over_quota.json()["detail"]["code"] == "byok_platform_quota_exhausted"
+                revoked = await client.delete(f"/provider-connections/{connection}", headers=signed(
+                    "providers:revoke", connection=connection))
+                assert revoked.status_code == 200
+                async with main.lifespan(main.app):
+                    approved = await client.post(f"/approvals/{pending_id}", headers=signed(), json={"decision": "approved"})
+                    assert approved.status_code == 200
+                    trace = await terminal(client, paused)
+                    assert "run.failed" in trace and "provider_unavailable" in trace and CANARY not in trace
+                    assert trace.count("event: tool.completed") == 1
+                    assert len(calls) == 3
+                replay = await client.post("/runs", headers=signed(), json=request)
+                assert replay.status_code == 201 and replay.json() == {
+                    "run_id": started.json()["run_id"], "status": "completed",
+                }
+                denied = await client.post("/runs", headers=signed(), json={**request, "request_id": str(uuid4())})
+                assert denied.status_code == 422 and CANARY not in denied.text
+                assert await pool.fetchval("SELECT sum(runs) FROM runtime.byok_usage_daily WHERE workspace_id=$1::uuid", workspace) == 2
+        finally:
+            await pool.execute("UPDATE runtime.admission_control SET accepting=$1,billing_safe=$2",
+                               switches["accepting"], switches["billing_safe"])
+            for query in (
+                "DELETE FROM runtime.provider_quota_reservations WHERE attempt_id IN (SELECT id FROM runtime.hosted_model_attempts WHERE workspace_id=$1::uuid)",
+                "DELETE FROM runtime.hosted_model_attempts WHERE workspace_id=$1::uuid",
+                "DELETE FROM runtime.byok_model_attempts WHERE run_id IN (SELECT id FROM runtime.runs WHERE workspace_id=$1::uuid)",
+                "DELETE FROM runtime.runs WHERE workspace_id=$1::uuid",
+                "DELETE FROM runtime.usage_daily WHERE workspace_id=$1::uuid",
+                "DELETE FROM runtime.byok_usage_daily WHERE workspace_id=$1::uuid",
+                "DELETE FROM runtime.provider_connection_events WHERE workspace_id=$1::uuid",
+                "DELETE FROM runtime.provider_connections WHERE workspace_id=$1::uuid",
+            ):
+                await pool.execute(query, workspace)
+            await pool.close()
+
+    asyncio.run(scenario())

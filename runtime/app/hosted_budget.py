@@ -1,9 +1,10 @@
 """Database-backed reservations for hosted calls. Unknown billable usage stays held."""
 
 from dataclasses import dataclass
+from datetime import timedelta, timezone
 from uuid import UUID, uuid4
 
-from .model_requests import HostedBudgetError
+from .model_requests import HostedBudgetError, ProviderCapacityUnavailable
 
 BUDGET_LOCK = 0x4C454749424C4511
 _TOKEN_SCALE = 1_000_000
@@ -23,8 +24,8 @@ class Price:
     max_billable_output_tokens: int
 
     def __post_init__(self):
-        values = vars(self).values()
-        if any(type(value) is not int or not 0 < value <= 10**9 for value in values):
+        if (any(type(value) is not int or not 0 <= value <= 10**9 for value in vars(self).values())
+                or not self.max_billable_input_tokens or not self.max_billable_output_tokens):
             raise ValueError("Unsupported rate configuration")
 
     def cost(self, input_tokens, output_tokens):
@@ -37,6 +38,7 @@ class Reservation:
     pool: object
     attempt_id: UUID
     price: Price
+    hosted_only: bool = False
 
     async def settle(self, usage):
         if not isinstance(usage, dict):
@@ -78,6 +80,10 @@ class Reservation:
                            WHERE id=$1 AND settled_microusd IS NULL""",
                         self.attempt_id, self.price.cost(*counts), *counts,
                     )
+                    await conn.execute(
+                        """UPDATE runtime.provider_quota_reservations SET settled_tokens=$2
+                           WHERE attempt_id=$1 AND settled_tokens IS NULL""", self.attempt_id, sum(counts),
+                    )
         if anomalous:
             raise HostedBudgetError(_RECONCILIATION_MESSAGE)
 
@@ -101,17 +107,61 @@ class Reservation:
             self.price.input_microusd_per_million, self.price.output_microusd_per_million,
             *bounded, *exceeded, *overflow,
         )
-        await conn.execute("UPDATE runtime.admission_control SET accepting=false, billing_safe=false")
+        await conn.execute("UPDATE runtime.admission_control SET accepting=accepting AND $1, billing_safe=false",
+                           self.hosted_only)
 
 
-async def reserve_attempt(pool, settings, run_id, owner, model, requested_max_tokens):
+async def _reserve_capacity(conn, route, attempt, now):
+    values = (route.provider_id, route.quota_scope)
+    required = route.max_input_tokens + route.max_output_tokens
+    minute = now.replace(second=0, microsecond=0)
+    day = minute.replace(hour=0, minute=0)
+    month = day.replace(day=1)
+    windows = [
+        (minute, minute + timedelta(minutes=1), route.requests_per_minute, route.tokens_per_minute, None),
+        (day, day + timedelta(days=1), route.requests_per_day, route.tokens_per_day, None),
+        (day, day + timedelta(days=1), route.model_requests_per_day, route.model_tokens_per_day, route.model_id),
+        (month, (month.replace(day=28) + timedelta(days=4)).replace(day=1),
+         route.requests_per_month, route.tokens_per_month, None),
+    ]
+    for start, end, requests, tokens, model in windows:
+        if not (requests or tokens):
+            continue
+        total = await conn.fetchrow(
+            """SELECT count(*) AS requests, coalesce(sum(CASE WHEN a.attempt_id IS NOT NULL THEN q.reserved_tokens
+                         ELSE coalesce(q.settled_tokens,q.reserved_tokens) END),0) AS tokens
+               FROM runtime.provider_quota_reservations q
+               LEFT JOIN runtime.hosted_budget_anomalies a ON q.attempt_id=a.attempt_id
+               WHERE q.provider_id=$1 AND q.scope_alias=$2 AND q.reserved_at >= $3 AND q.reserved_at < $4
+                 AND ($5::text IS NULL OR q.model_id=$5)""", *values, start, end, model,
+        )
+        if (requests and total["requests"] >= requests) or (tokens and total["tokens"] + required > tokens):
+            raise ProviderCapacityUnavailable("The shared model capacity is exhausted. Try another available route later.")
+    await conn.execute(
+        """INSERT INTO runtime.provider_quota_reservations
+           (attempt_id,provider_id,scope_alias,model_id,reserved_tokens,reserved_at) VALUES ($1,$2,$3,$4,$5,$6)""",
+        attempt, *values, route.model_id, required, now,
+    )
+
+
+async def reserve_attempt(pool, settings, run_id, owner, model, requested_max_tokens, *, route=None):
+    zero = bool(route and route.tariff == "verified_zero")
     try:
-        price = Price(**settings.hosted_model_rates[model])
+        if route and route.tariff not in ("verified_zero", "verified_paid"):
+            raise ValueError
+        price = Price(0, 0, route.max_input_tokens, route.max_output_tokens) if zero else Price(
+            **settings.hosted_model_rates[route.key if route else model],
+        )
+        if not zero and price.cost(price.max_billable_input_tokens, price.max_billable_output_tokens) <= 0:
+            raise ValueError
+        if route and (price.max_billable_input_tokens != route.max_input_tokens
+                      or price.max_billable_output_tokens != route.max_output_tokens):
+            raise ValueError
         if type(requested_max_tokens) is not int or not 0 < requested_max_tokens <= price.max_billable_output_tokens:
             raise ValueError
         limits = (settings.hosted_run_budget_microusd, settings.hosted_workspace_month_budget_microusd,
                   settings.hosted_global_month_budget_microusd)
-        if not all(0 < limit <= 10**15 for limit in limits):
+        if not zero and not all(0 < limit <= 10**15 for limit in limits):
             raise ValueError
     except (AttributeError, KeyError, TypeError, ValueError):
         raise HostedBudgetError("Hosted model pricing or limits are not configured.") from None
@@ -126,13 +176,16 @@ async def reserve_attempt(pool, settings, run_id, owner, model, requested_max_to
             if await conn.fetchval("SELECT billing_safe FROM runtime.admission_control") is not True:
                 raise HostedBudgetError(_RECONCILIATION_MESSAGE)
             scope = await conn.fetchrow(
-                """SELECT workspace_id, date_trunc('month', clock_timestamp() AT TIME ZONE 'UTC')::date AS month
+                """SELECT workspace_id, clock_timestamp() AS now
                    FROM runtime.runs WHERE id=$1 AND worker_id=$2 AND lease_until > clock_timestamp()
                    AND status='running' FOR UPDATE""", run_id, owner,
             )
             if scope is None:
                 raise HostedBudgetError("The run no longer owns permission to call the model.")
-            totals = await conn.fetchrow(
+            now = scope["now"].astimezone(timezone.utc)
+            month = now.date().replace(day=1)
+            if not zero:
+                totals = await conn.fetchrow(
                 """WITH applicable AS (
                        SELECT attempt.run_id, attempt.workspace_id, attempt.month,
                               CASE WHEN anomaly.attempt_id IS NOT NULL THEN attempt.reserved_microusd
@@ -145,15 +198,20 @@ async def reserve_attempt(pool, settings, run_id, owner, model, requested_max_to
                           coalesce(sum(cost) FILTER (WHERE month=$1 AND workspace_id=$2),0) AS workspace,
                           coalesce(sum(cost) FILTER (WHERE month=$1),0) AS global
                    FROM applicable""",
-                scope["month"], scope["workspace_id"], run_id,
-            )
-            if any(total + reserve > limit for total, limit in zip(
-                (totals["run"], totals["workspace"], totals["global"]), limits,
-            )):
-                raise HostedBudgetError("Hosted model budget reached. Try a smaller run or contact support.")
+                    month, scope["workspace_id"], run_id,
+                )
+                if any(total + reserve > limit for total, limit in zip(
+                    (totals["run"], totals["workspace"], totals["global"]), limits,
+                )):
+                    raise HostedBudgetError("Hosted model budget reached. Try a smaller run or contact support.")
             await conn.execute(
                 """INSERT INTO runtime.hosted_model_attempts
-                   (id,run_id,workspace_id,month,model,reserved_microusd) VALUES ($1,$2,$3,$4,$5,$6)""",
-                attempt_id, run_id, scope["workspace_id"], scope["month"], model, reserve,
+                   (id,run_id,workspace_id,month,model,reserved_microusd,provider_id,clearance_revision,tariff)
+                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)""",
+                attempt_id, run_id, scope["workspace_id"], month, model, reserve,
+                route.provider_id if route else None, route.revision if route else None,
+                route.tariff if route else "verified_paid",
             )
-    return Reservation(pool, attempt_id, price)
+            if route:
+                await _reserve_capacity(conn, route, attempt_id, now)
+    return Reservation(pool, attempt_id, price, hosted_only=route is not None)

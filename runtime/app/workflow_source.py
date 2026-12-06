@@ -57,7 +57,8 @@ zstandard==0.25.0
 
 @lru_cache
 def _workflow_modules() -> str:
-    paths = ("builder.py", "config.py", "db.py", "demos/governed_agent.py", "guardrails.py", "model_requests.py")
+    paths = ("builder.py", "config.py", "db.py", "demos/governed_agent.py", "guardrails.py",
+             "model_requests.py", "providers/__init__.py")
     modules = []
     for path in paths:
         lines = (_APP / path).read_text(encoding="utf-8").splitlines(keepends=True)
@@ -65,7 +66,7 @@ def _workflow_modules() -> str:
     return "\n".join(modules)
 
 
-def workflow_source(graph: WorkflowGraph, agents: dict[str, AgentSpec], *, policy: Policy = BASELINE) -> str:
+def workflow_source(graph: WorkflowGraph, agents: dict[str, AgentSpec], *, policy: Policy = BASELINE, inference=None) -> str:
     settings = get_settings()
     # Only execution settings needed for parity. Credentials and hosted URLs
     # are never read into the artifact; the local process supplies its own key.
@@ -76,13 +77,20 @@ def workflow_source(graph: WorkflowGraph, agents: dict[str, AgentSpec], *, polic
         "fallback_model": settings.fallback_model,
         "budget": settings.model_request_budget_seconds,
         "guardrails": policy.snapshot(),
+        **({"inference": {
+            "funding_mode": inference.mode,
+            "routes": [route.model_dump() for route in inference.routes],
+            "overrides": [route.model_dump() for route in inference.overrides],
+        }} if inference else {}),
     }, indent=2)
     manifest = "\n".join(f"    {line!r}" for line in spec.splitlines(keepends=True))
+    key_name = f"{inference.routes[0].provider_id.upper()}_API_KEY" if inference else "NVIDIA_API_KEY"
     return f'''# Legible workflow snapshot. Python 3.13.
 # Print pinned dependencies: python workflow.py --requirements
-# Set NVIDIA_API_KEY in your environment. Tools use seeded mock data only.
+# Set {key_name} in your environment. Tools use seeded mock data only.
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -105,12 +113,42 @@ async def run_local():
     from app.builder import AgentSpec, WorkflowGraph, execute_workflow
     from app.config import get_settings
     from app.guardrails import GuardrailBlocked, Guardrails, Policy, enforcement
+    from app.model_requests import DispatchTarget, ProviderUnavailable, inference_targets
+    from app.providers import ChatAdapter, ENDPOINTS
     from langsmith import tracing_context
 
     settings = get_settings()
     settings.nvidia_model = spec["model"]
     settings.fallback_model = spec["fallback_model"]
     settings.model_request_budget_seconds = spec["budget"]
+    route_token = None
+    if "inference" in spec:
+        # A local copy always uses the recipient's account, never Legible's.
+        # Pin the original primary; opting into charging another account is
+        # deliberately not automatic in the standalone launcher.
+        route = spec["inference"]["routes"][0]
+        provider = route["provider_id"]
+
+        async def authorize(_max_tokens):
+            key = os.environ.get(provider.upper() + "_API_KEY")
+            if not key:
+                raise ProviderUnavailable("Set your own " + provider.upper() + "_API_KEY to run this snapshot.")
+            return key, None
+
+        endpoint = ENDPOINTS[provider]
+        fixture = os.environ.get("LEGIBLE_LOCAL_FIXTURE_BASE")
+        if fixture:
+            from urllib.parse import urlsplit
+            parts = urlsplit(fixture)
+            if parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "::1") or parts.username or parts.password:
+                raise SystemExit("The local fixture endpoint must use HTTP loopback.")
+            endpoint = fixture.rstrip("/")
+        def target(pinned, override=False):
+            adapter = ChatAdapter(provider, endpoint, pinned["upstream"], pinned["serving_name"])
+            return DispatchTarget(pinned["model_id"], adapter, pinned["max_input_tokens"],
+                                  pinned["max_output_tokens"], authorize, override=override)
+
+        route_token = inference_targets.set((target(route), *(target(pinned, True) for pinned in spec["inference"]["overrides"])))
     graph = WorkflowGraph.model_validate(spec["graph"])
     agents = {{key: AgentSpec.model_validate(value) for key, value in spec["agents"].items()}}
     run_id = uuid4().hex
@@ -155,6 +193,9 @@ async def run_local():
             await execute_workflow(run_id, task, graph, agents, emit, set_status, local_approval=approve)
     except GuardrailBlocked as exc:
         print(str(exc), file=sys.stderr)
+    finally:
+        if route_token is not None:
+            inference_targets.reset(route_token)
     return outcome
 
 

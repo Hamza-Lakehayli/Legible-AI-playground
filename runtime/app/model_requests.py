@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
@@ -12,6 +13,7 @@ from langchain_core.runnables import RunnableLambda
 
 from .config import get_settings
 from .guardrails import MAX_BYTES, GuardrailBlocked, checked, current_guardrails
+from .providers import ChatAdapter, ModelRequest, ModelResponse
 
 
 class ModelRequestError(RuntimeError):
@@ -28,6 +30,27 @@ class ModelRequestCancelled(RuntimeError):
 
 class HostedBudgetError(RuntimeError):
     """Safe error; budget blocks never fall back to a different model."""
+
+
+class ProviderUnavailable(RuntimeError):
+    """A pinned route or connection is no longer eligible for dispatch."""
+
+
+class ProviderCapacityUnavailable(ProviderUnavailable):
+    """The route was refused before dispatch by the shared capacity meter."""
+
+
+@dataclass(frozen=True)
+class DispatchTarget:
+    model: str
+    adapter: ChatAdapter
+    max_input_tokens: int
+    max_output_tokens: int
+    authorize: Callable[[int], Awaitable[tuple[str, Any]]]
+    override: bool = False
+
+
+inference_targets: ContextVar[tuple[DispatchTarget, ...] | None] = ContextVar("inference_targets", default=None)
 
 
 reserve_hosted_attempt: ContextVar[Callable[..., Awaitable[Any]] | None] = ContextVar(
@@ -107,15 +130,37 @@ async def _bounded_reply(response):
     return data
 
 
-async def _request_with_budget(body: dict[str, Any], *, extension: float = 0) -> dict:
+async def _request_with_budget(body: ModelRequest, *, extension: float = 0) -> ModelResponse:
     settings = get_settings()
-    if not settings.nvidia_api_key:
-        raise ModelRequestError("NVIDIA_API_KEY is not configured", [])
+    targets = inference_targets.get()
+    if targets is None:
+        if not settings.nvidia_api_key:
+            raise ModelRequestError("NVIDIA_API_KEY is not configured", [])
+        primary = body["model"]
+        models = [primary]
+        if settings.fallback_model and settings.fallback_model != primary:
+            models.append(settings.fallback_model)
+        adapter = ChatAdapter("legacy", settings.nvidia_base_url.rstrip("/"))
+        reserve = reserve_hosted_attempt.get()
 
-    primary = body["model"]
-    models = [primary]
-    if settings.fallback_model and settings.fallback_model != primary:
-        models.append(settings.fallback_model)
+        def legacy_target(model):
+            async def authorize(max_tokens):
+                hold = await reserve(model, max_tokens) if reserve else None
+                return settings.nvidia_api_key, hold
+            return DispatchTarget(model, adapter, MAX_BYTES, 20_000, authorize)
+
+        targets = tuple(legacy_target(model) for model in models)
+    if not targets:
+        raise ProviderUnavailable("No approved model route is available for this run.")
+    preference = body.get("node_model")
+    if preference and targets[0].adapter.provider != "legacy":
+        targets = tuple(target for target in targets
+                        if (target.override or len(targets) == 1 or target is targets[0]) and
+                        f"{target.adapter.provider}:{target.model}" == preference)
+        if not targets:
+            raise ProviderUnavailable("The node's confirmed model is no longer available.")
+    else:
+        targets = tuple(target for target in targets if not target.override)
     attempts: list[dict] = []
     budget = settings.model_request_budget_seconds
     deadline = asyncio.get_running_loop().time() + budget + extension
@@ -123,38 +168,59 @@ async def _request_with_budget(body: dict[str, Any], *, extension: float = 0) ->
         # HTTPX timeouts bound individual I/O operations. asyncio.timeout also
         # bounds their combined wall time, including both model attempts.
         async with asyncio.timeout_at(deadline):
-            async with httpx.AsyncClient() as client:
-                for index, model in enumerate(models):
+            client_options = {} if targets[0].adapter.provider == "legacy" else {"trust_env": False}
+            async with httpx.AsyncClient(**client_options) as client:
+                for index, target in enumerate(targets):
+                    model = target.model
                     remaining = deadline - asyncio.get_running_loop().time()
                     if remaining <= 0:
                         raise TimeoutError
                     attempt: dict = {"model": model}
+                    started = asyncio.get_running_loop().time()
+                    if target.adapter.provider != "legacy":
+                        attempt["provider"] = target.adapter.provider
                     attempts.append(attempt)
                     try:
                         # Leave time for the fallback even when the primary
                         # connects successfully but never returns a response.
-                        attempt_budget = min(remaining, budget / 2) if index == 0 and len(models) == 2 else remaining
+                        attempt_budget = min(remaining, budget / 2) if index == 0 and len(targets) == 2 else remaining
                         async with asyncio.timeout(attempt_budget):
                             messages = [_safe_message(message, "model_input") for message in body["messages"]]
                             payload = {**body, "model": model, "messages": messages}
-                            if len(json.dumps(payload, ensure_ascii=False).encode()) > MAX_BYTES:
+                            payload.pop("node_model", None)
+                            if target.adapter.provider != "legacy":
+                                payload["max_tokens"] = min(body.get("max_tokens", 700), target.max_output_tokens)
+                            payload = target.adapter.payload(payload)
+                            payload_bytes = len(json.dumps(payload, ensure_ascii=False).encode())
+                            if payload_bytes > MAX_BYTES or (
+                                target.adapter.provider != "legacy" and payload_bytes + 1024 > target.max_input_tokens
+                            ):
                                 _block_model_size("model_input")
-                            reserve = reserve_hosted_attempt.get()
-                            reservation = await reserve(model, body.get("max_tokens")) if reserve else None
+                            key, reservation = await target.authorize(
+                                payload.get("max_completion_tokens", payload.get("max_tokens")),
+                            )
+                            if target.adapter.provider != "legacy" and reservation is not None:
+                                attempt["attempt_id"] = str(getattr(reservation, "attempt_id", getattr(reservation, "id", "")))
                             async with client.stream(
                                 "POST",
-                                f"{settings.nvidia_base_url.rstrip('/')}/chat/completions",
-                                headers={"Authorization": f"Bearer {settings.nvidia_api_key}",
+                                f"{target.adapter.endpoint}/chat/completions",
+                                headers={"Authorization": f"Bearer {key}",
                                          "Accept-Encoding": "identity"},
                                 json=payload,
                                 timeout=attempt_budget,
+                                follow_redirects=False,
                             ) as response:
                                 response.raise_for_status()
                                 data = await _bounded_reply(response)
                     except httpx.HTTPStatusError as exc:
                         status = exc.response.status_code
                         reason = f"HTTP {status}"
-                        retryable = status == 429 or 500 <= status < 600
+                        retryable = (status == 429 and target.adapter.provider == "legacy") or 500 <= status < 600
+                    except ProviderCapacityUnavailable:
+                        if index == len(targets) - 1:
+                            raise
+                        reason = "shared provider capacity exhausted"
+                        retryable = True
                     except (TimeoutError, httpx.TimeoutException, httpx.NetworkError) as exc:
                         reason = "connection error" if isinstance(exc, httpx.NetworkError) else "request timeout"
                         retryable = True
@@ -163,6 +229,7 @@ async def _request_with_budget(body: dict[str, Any], *, extension: float = 0) ->
                             result = json.loads(data)
                             if reservation is not None and isinstance(result, dict):
                                 await reservation.settle(result.get("usage"))
+                            target.adapter.validate_identity(result, model)
                             raw = result["choices"][0]["message"]
                             if not isinstance(raw, dict):
                                 raise TypeError
@@ -185,15 +252,27 @@ async def _request_with_budget(body: dict[str, Any], *, extension: float = 0) ->
                                     if isinstance(usage, dict) and type(usage.get(key)) is int
                                     and 0 <= usage[key] <= 2**31 - 1
                                 }
-                                return {"choices": [{"message": message}], "usage": usage, "_trace": {
+                                trace = {
                                     "model": served if isinstance(served, str) and served else model,
                                     "attempts": attempts,
-                                }}
+                                }
+                                if target.adapter.provider != "legacy":
+                                    attempt["outcome"] = "returned"
+                                    attempt["latency_ms"] = round((asyncio.get_running_loop().time() - started) * 1000)
+                                    trace["provider"] = target.adapter.provider
+                                    trace["usage_status"] = "reported" if len(usage) == 2 else "unknown"
+                                    finish = result["choices"][0].get("finish_reason")
+                                    if finish in ("stop", "length", "tool_calls", "content_filter"):
+                                        trace["finish_reason"] = finish
+                                return {"choices": [{"message": message}], "usage": usage, "_trace": trace}
                             reason = "empty model response"
                         retryable = True
 
                     attempt["error"] = reason
-                    if not retryable or index == len(models) - 1:
+                    if target.adapter.provider != "legacy":
+                        attempt["outcome"] = "failed"
+                        attempt["latency_ms"] = round((asyncio.get_running_loop().time() - started) * 1000)
+                    if not retryable or index == len(targets) - 1:
                         raise ModelRequestError(f"Model request failed ({reason}).", attempts) from None
     except TimeoutError:
         if attempts:
@@ -204,7 +283,7 @@ async def _request_with_budget(body: dict[str, Any], *, extension: float = 0) ->
     raise ModelRequestError("Model request could not be completed.", attempts)
 
 
-_model_request = RunnableLambda(_request_with_budget, name="nvidia_chat_completion")
+_model_request = RunnableLambda(_request_with_budget, name="provider_chat_completion")
 
 
 async def request_completion(body: dict[str, Any]) -> dict:

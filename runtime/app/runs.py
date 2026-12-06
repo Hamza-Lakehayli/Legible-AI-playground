@@ -26,6 +26,9 @@ from .guardrails import (
 from langsmith import tracing_context
 from .workspace_policy import change_policy, policy_summary, read_policy
 from .hosted_budget import reserve_attempt
+from .provider_connections import router as provider_router
+from .provider_routing import ModelSelection, RunInference, dispatch_targets, inference_binding, pin_selection
+from .providers import Funding, approved_routes
 from .builder import (
     AgentSpec,
     WorkflowContinuation,
@@ -47,9 +50,10 @@ from .demos.governed_agent import (
     execute_governed_agent,
 )
 from .workflow_checkpoints import claim_resume, save_checkpoint
-from .model_requests import ModelRequestCancelled, model_wait_control
+from .model_requests import ModelRequestCancelled, ProviderUnavailable, inference_targets, model_wait_control
 
 router = APIRouter()
+router.include_router(provider_router)
 _tasks: set[asyncio.Task[None]] = set()
 _TERMINAL = {"completed", "failed", "expired", "cancelled"}
 _ADMISSION_LOCK = 0x4C454749424C4501
@@ -60,6 +64,8 @@ logger = logging.getLogger(__name__)
 class StartRunBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     request_id: UUID | None = None
+    funding_mode: Funding | None = None
+    model_selection: ModelSelection | None = None
 
     input: str = Field(min_length=1, max_length=5000)
     kind: Literal["agent", "workflow"] = "agent"
@@ -276,26 +282,28 @@ async def _write_findings(conn, run_id, guardrails=None):
 
 async def _reserve_admission(
     conn: Any, workspace_id: str, quota: tuple[Literal["week", "day"], int],
-    capacity: int, workspace_capacity: int,
+    capacity: int, workspace_capacity: int, *, mode: Funding = "hosted_free",
 ) -> None:
     # Admission serializes the period read and daily ledger increment.
     period, limit = quota
     now = await conn.fetchval("SELECT clock_timestamp()")
     today, first, reset = _usage_window(now, period)
+    ledger = "byok_usage_daily" if mode == "byok" else "usage_daily"
     used = await conn.fetchval(
-        """SELECT coalesce(sum(runs), 0) FROM runtime.usage_daily
-           WHERE workspace_id=$1::uuid AND day BETWEEN $2 AND $3""",
+        f"""SELECT coalesce(sum(runs), 0) FROM runtime.{ledger}
+            WHERE workspace_id=$1::uuid AND day BETWEEN $2 AND $3""",
         workspace_id, first, today,
     )
     if used >= limit:
         retry_after = max(1, math.ceil((reset - now).total_seconds()))
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, {
-            "code": "run_quota", "period": period, "limit": limit, "resets_at": reset.isoformat(),
+            "code": "byok_platform_quota_exhausted" if mode == "byok" else "run_quota",
+            "period": period, "limit": limit, "resets_at": reset.isoformat(),
         }, headers={"Retry-After": str(retry_after)})
     await conn.execute(
-        """INSERT INTO runtime.usage_daily (workspace_id, day, runs)
+        f"""INSERT INTO runtime.{ledger} (workspace_id, day, runs)
            VALUES ($1::uuid, $2, 1)
-           ON CONFLICT (workspace_id, day) DO UPDATE SET runs = usage_daily.runs + 1""",
+           ON CONFLICT (workspace_id, day) DO UPDATE SET runs = {ledger}.runs + 1""",
         workspace_id, today,
     )
     active = await conn.fetchval(
@@ -415,6 +423,8 @@ def _failure_payload(exc: Exception) -> dict:
         return {"code": "guardrail_blocked", "message": str(exc)}
     if isinstance(exc, HostedBudgetError):
         return {"code": "hosted_budget", "message": str(exc)}
+    if isinstance(exc, ProviderUnavailable):
+        return {"code": "provider_unavailable", "message": str(exc)}
     if isinstance(exc, ModelRequestError):
         return {"code": "model_error", "message": str(exc), "attempts": exc.attempts}
     return {"code": "runtime_error", "message": "The run could not be completed."}
@@ -435,19 +445,28 @@ async def _renew_lease(run_id: str, owner: UUID) -> None:
                 )
 
 
-async def _with_lease(worker, run_id: str, body, owner: UUID, policy: Policy) -> None:
+async def _with_lease(worker, run_id: str, body, owner: UUID, policy: Policy, binding=None) -> None:
     from .model_requests import reserve_hosted_attempt
 
     async def reserve(model, max_tokens):
+        if not getattr(get_settings(), "legacy_inference_enabled", False):
+            raise ProviderUnavailable("Legacy inference is disabled. Start a new run with an approved model.")
         return await reserve_attempt(await _require_pool(), get_settings(), run_id, owner, model, max_tokens)
 
     heartbeat = asyncio.create_task(_renew_lease(run_id, owner))
     token = model_wait_control.set(partial(_control_model_wait, run_id, owner))
     budget_token = reserve_hosted_attempt.set(reserve)
+    binding_token = inference_binding.set(binding)
+    route_token = inference_targets.set(()) if binding else None
     try:
+        if binding:
+            inference_targets.set(dispatch_targets(await _require_pool(), run_id, owner, binding))
         with enforcement(Guardrails(policy)), tracing_context(enabled=False):
             await worker(run_id, body, owner=owner)
     finally:
+        if route_token is not None:
+            inference_targets.reset(route_token)
+        inference_binding.reset(binding_token)
         reserve_hosted_attempt.reset(budget_token)
         model_wait_control.reset(token)
         heartbeat.cancel()
@@ -731,8 +750,8 @@ async def _claim_workflow_resume(run_id: str, *, reconcile: bool = False):
             return owner, snapshot, result
 
 
-def _schedule_worker(worker, run_id: str, body, owner: UUID, policy: Policy = BASELINE) -> None:
-    task = asyncio.create_task(_with_lease(worker, run_id, body, owner, policy))
+def _schedule_worker(worker, run_id: str, body, owner: UUID, policy: Policy = BASELINE, binding=None) -> None:
+    task = asyncio.create_task(_with_lease(worker, run_id, body, owner, policy, binding))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
 
@@ -744,7 +763,15 @@ async def _dispatch_workflow_resume(run_id: str, *, reconcile: bool = False) -> 
     owner, snapshot, result = claimed
     body = StartRunBody(kind="workflow", input=snapshot.input, graph=snapshot.graph, agents=snapshot.agents)
     policy = Policy(**snapshot.guardrail_policy) if snapshot.guardrail_policy else BASELINE
-    _schedule_worker(partial(_run_builder_worker, resume=(snapshot, result)), run_id, body, owner, policy)
+    async with (await _require_pool()).acquire() as conn:
+        saved = await conn.fetchval("SELECT inference FROM runtime.runs WHERE id=$1", run_id)
+    try:
+        binding = RunInference.model_validate_json(saved) if saved is not None else None
+    except ValueError:
+        await finish_run(run_id, "failed", {"code": "provider_unavailable", "message": "The run's pinned model route is invalid."},
+                         owner=owner)
+        return
+    _schedule_worker(partial(_run_builder_worker, resume=(snapshot, result)), run_id, body, owner, policy, binding)
 
 
 async def _run_worker(run_id: str, task_input: str, *, owner: UUID) -> None:
@@ -786,7 +813,8 @@ async def _run_builder_worker(
             if resume is None:
                 guard = current_guardrails()
                 await emit(run_id, "workflow.source", {
-                    "python": workflow_source(body.graph, body.agents, policy=guard.policy if guard else BASELINE),
+                    "python": workflow_source(body.graph, body.agents, policy=guard.policy if guard else BASELINE,
+                                              inference=inference_binding.get()),
                 })
             await execute_workflow(
                 run_id,
@@ -826,7 +854,7 @@ async def _run_builder_worker(
 @router.post("/runs", status_code=status.HTTP_201_CREATED, openapi_extra=_body_schema(StartRunBody))
 async def start_run(request: Request) -> dict:
     claims = _claims_from_request(request, expected_demo="governed-agent")
-    quota = _run_quota(claims)
+    hosted_quota = _run_quota(claims)
     try:
         body = StartRunBody.model_validate(await _read_bounded_json(request, 512 * 1024))
     except (ValueError, RecursionError) as exc:
@@ -839,9 +867,15 @@ async def start_run(request: Request) -> dict:
     run_id = f"run_{uuid4().hex}"
     owner = uuid4()
     settings = get_settings()
+    mode = body.funding_mode or "hosted_free"
+    quota = ("day", settings.byok_daily_limit) if mode == "byok" else hosted_quota
     digest = None
     if body.request_id is not None:
-        payload = body.model_dump(mode="json", exclude={"request_id"})
+        # Keep the legacy digest unchanged for in-flight clients during cutover.
+        omitted = {"request_id"}
+        if body.funding_mode is None and body.model_selection is None:
+            omitted |= {"funding_mode", "model_selection"}
+        payload = body.model_dump(mode="json", exclude=omitted)
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     async with pool.acquire() as conn:
@@ -857,17 +891,20 @@ async def start_run(request: Request) -> dict:
                     if existing["request_digest"] != digest:
                         raise HTTPException(409, "Request ID already belongs to a different run request")
                     return {"run_id": existing["id"], "status": existing["status"]}
-            if await conn.fetchval("SELECT accepting AND billing_safe FROM runtime.admission_control") is not True:
+            admission_query = ("SELECT accepting FROM runtime.admission_control" if mode == "byok"
+                               else "SELECT accepting AND billing_safe FROM runtime.admission_control")
+            if await conn.fetchval(admission_query) is not True:
                 raise HTTPException(503, {"code": "admissions_paused", "message": "New runs are temporarily paused."},
                                     headers={"Retry-After": "60"})
             policy = await read_policy(conn, claims["ws"])
             guard = Guardrails(policy)
             try:
-                data = body.model_dump(mode="json")
-                data.pop("request_id")
+                data = body.model_dump(mode="json", exclude={"request_id", "funding_mode", "model_selection"})
                 body = StartRunBody.model_validate({
                     **guard.scan(data, "admission", free_text=free_workflow_text),
                     "request_id": body.request_id,
+                    "funding_mode": body.funding_mode,
+                    "model_selection": body.model_selection,
                 })
                 if body.spec is not None:
                     validate_hosted_agent(body.spec)
@@ -882,8 +919,28 @@ async def start_run(request: Request) -> dict:
                 raise HTTPException(422, "Workflow fields are invalid after safety checks.") from None
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
+            binding = None
+            if body.funding_mode or body.model_selection or approved_routes(settings, "hosted_free"):
+                if body.model_selection is not None and body.funding_mode is None:
+                    raise HTTPException(422, "Choose an explicit funding mode for the selected model.")
+                try:
+                    specs = [body.spec] if body.spec else list(body.agents.values())
+                    tools = (any(spec.tools for spec in specs) if body.graph or body.spec else True)
+                    overrides = [spec.model for spec in specs if spec.model]
+                    if body.graph:
+                        overrides.extend(node.config["model"] for node in body.graph.nodes
+                                         if node.type == "llm" and node.config.get("model"))
+                    binding = await pin_selection(conn, settings, claims, mode, body.model_selection,
+                                                  tools=tools, overrides=overrides)
+                except ProviderUnavailable as exc:
+                    raise HTTPException(422, {"code": "provider_unavailable", "message": str(exc)}) from None
+            elif getattr(settings, "legacy_inference_enabled", None) is False and (
+                body.graph is None or any(node.type in ("llm", "agent") for node in body.graph.nodes)
+            ):
+                raise HTTPException(422, {"code": "provider_unavailable",
+                                          "message": "No Legible-funded model is enabled. Connect your own provider or use the editor."})
             await _reserve_admission(
-                conn, claims["ws"], quota, settings.max_active_runs, settings.max_active_runs_per_workspace,
+                conn, claims["ws"], quota, settings.max_active_runs, settings.max_active_runs_per_workspace, mode=mode,
             )
             await conn.execute(
                 f"""INSERT INTO runtime.runs
@@ -897,9 +954,13 @@ async def start_run(request: Request) -> dict:
                     "UPDATE runtime.runs SET request_id = $2, request_digest = $3 WHERE id = $1",
                     run_id, body.request_id, digest,
                 )
+            if binding is not None:
+                await conn.execute("UPDATE runtime.runs SET inference=$2::jsonb, model=$3 WHERE id=$1",
+                                   run_id, binding.model_dump_json(), binding.routes[0].model_id)
             await _insert_event(conn, run_id, "run.started", {
                 "demo": claims["demo"],
-                "model": settings.nvidia_model,
+                "model": binding.routes[0].model_id if binding else settings.nvidia_model,
+                **(binding.public() if binding else {}),
                 "kind": body.kind,
                 "guardrail_version": policy.version,
                 "guardrail_revision": policy.revision,
@@ -907,10 +968,36 @@ async def start_run(request: Request) -> dict:
             await _write_findings(conn, run_id, guard)
 
     if body.kind == "workflow" or body.spec is not None:
-        _schedule_worker(_run_builder_worker, run_id, body, owner, policy)
+        _schedule_worker(_run_builder_worker, run_id, body, owner, policy, binding)
     else:
-        _schedule_worker(_run_worker, run_id, body.input, owner, policy)
+        _schedule_worker(_run_worker, run_id, body.input, owner, policy, binding)
     return {"run_id": run_id, "status": "queued"}
+
+
+@router.get("/provider-allowances")
+async def provider_allowances(request: Request):
+    claims = _claims_from_request(request, purpose="providers:allowances")
+    settings = get_settings()
+    async with (await _require_pool()).acquire() as conn:
+        now = await conn.fetchval("SELECT clock_timestamp()")
+
+        async def read(ledger, period, limit):
+            today, first, reset = _usage_window(now, period)
+            used = await conn.fetchval(f"""SELECT coalesce(sum(runs),0) FROM runtime.{ledger}
+                                           WHERE workspace_id=$1::uuid AND day BETWEEN $2 AND $3""",
+                                       claims["ws"], first, today)
+            return {"limit": limit, "remaining": max(0, limit - used), "period": period, "resets_at": reset.isoformat()}
+
+        flags = await conn.fetchrow("SELECT accepting,billing_safe FROM runtime.admission_control")
+        result = {
+            "hosted_free": await read("usage_daily", *_run_quota(claims)),
+            "byok": await read("byok_usage_daily", "day", settings.byok_daily_limit),
+            "accepting": bool(flags and flags["accepting"]),
+            "hosted_available": bool(flags and flags["accepting"] and flags["billing_safe"] and any(
+                r.provider_id in settings.hosted_provider_keys for r in approved_routes(settings, "hosted_free")
+            )),
+        }
+    return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/workspace-guardrails")

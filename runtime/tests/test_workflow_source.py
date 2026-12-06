@@ -11,11 +11,55 @@ import pytest
 from app import builder
 from app.builder import AgentSpec, WorkflowGraph
 from app.guardrails import Policy
+from app.provider_routing import PinnedRoute, RunInference
 from app.workflow_source import workflow_source
 
 
 def _export_python():
     return os.environ.get("LEGIBLE_EXPORT_PYTHON", sys.executable)
+
+
+def test_provider_snapshot_executes_with_local_key_and_no_connection_binding(tmp_path, monkeypatch):
+    authenticated = []
+
+    class Model(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            authenticated.append(self.headers.get("Authorization") == "Bearer fixture-local-recipient")
+            data = json.dumps({"model": request["model"],
+                               "choices": [{"message": {"content": "Portable provider fixture."}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    graph = WorkflowGraph.model_validate({
+        "nodes": [{"id": "start", "type": "start"}, {"id": "model", "type": "llm", "config": {"prompt": "{{input}}"}},
+                  {"id": "end", "type": "end"}],
+        "edges": [{"id": "a", "source": "start", "target": "model"}, {"id": "b", "source": "model", "target": "end"}],
+    })
+    connection = "c842d0fc-7c7b-414a-ae4d-2c8686dc8031"
+    export = workflow_source(graph, {}, inference=RunInference(mode="byok", connection=connection, generation=9, routes=[
+        PinnedRoute(provider_id="openai", model_id="fixture-openai", revision="fixture", upstream=None, serving_name=None,
+                    max_input_tokens=8192, max_output_tokens=1000),
+    ]))
+    assert connection not in export and "fixture-local-recipient" not in export
+    script = tmp_path / "provider-workflow.py"
+    script.write_text(export, encoding="utf-8")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+        monkeypatch.setenv("LEGIBLE_LOCAL_FIXTURE_BASE", f"http://127.0.0.1:{server.server_port}/v1")
+        monkeypatch.setenv("OPENAI_API_KEY", "fixture-local-recipient")
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            result = subprocess.run([_export_python(), str(script)], input="Synthetic export\n",
+                                    text=True, capture_output=True, timeout=30, cwd=tmp_path)
+        finally:
+            server.shutdown()
+            worker.join()
+    assert result.returncode == 0, result.stderr
+    assert authenticated == [True]
+    assert "Portable provider fixture." in result.stdout
 
 
 @pytest.mark.parametrize(("task", "answer", "exit_code"), [
