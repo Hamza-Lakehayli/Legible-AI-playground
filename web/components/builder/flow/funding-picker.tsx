@@ -57,6 +57,7 @@ export function useFundingSelection(workflow: string, preference: InferencePrefe
     (item) => item.provider_id === chosen.provider_id && item.check_status !== "invalid",
   ) : undefined;
   const consentKey = connection ? JSON.stringify([workflow, mode, model, connection.id, connection.generation]) : null;
+  if (confirmed !== null && confirmed !== consentKey) setConfirmed(null);
   const consent = consentKey !== null && consentKey === confirmed;
   const allowances = current?.allowances;
   const eligible = !allowances || (allowances.accepting && allowances[mode].remaining > 0
