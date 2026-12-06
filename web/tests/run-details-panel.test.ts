@@ -15,6 +15,19 @@ function event(
 }
 
 describe("RunDetailsPanel", () => {
+  it("labels partial provider usage and keeps reported zero visible", () => {
+    const markup = renderToStaticMarkup(createElement(RunDetailsPanel, {
+      events: [event(1, "run.completed", { provider_usage_summary: {
+        input: { status: "partial", known_tokens: 12 },
+        output: { status: "reported", known_tokens: 0 },
+      } })],
+      runId: "run-1", runState: "completed", busy: false, error: null,
+      nodeIds: new Set<string>(), onShowNode: vi.fn(),
+    }));
+    expect(markup).toContain("Partially reported: 12 known");
+    expect(markup).toMatch(/<dd[^>]*>0<\/dd>/);
+  });
+
   it("renders the run details when a tool completion has no result", () => {
     const markup = renderToStaticMarkup(createElement(RunDetailsPanel, {
       events: [event(1, "tool.completed", { tool: "orders.refund" })],

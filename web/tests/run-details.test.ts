@@ -138,4 +138,23 @@ describe("Playground run details", () => {
       outputTokens: 76,
     });
   });
+
+  it("does not substitute a legacy aggregate for an unknown provider dimension", () => {
+    const usage = getCompletedRunUsage([event(1, "run.completed", {
+      tokens_in: 1200,
+      tokens_out: 65,
+      provider_usage_summary: {
+        input: { status: "unknown", known_tokens: null },
+        output: { status: "reported", known_tokens: 0 },
+      },
+    })]);
+    expect(usage).toEqual({
+      inputTokens: null, outputTokens: 0,
+      providerUsage: { input: { status: "unknown" }, output: { status: "reported", knownTokens: 0 } },
+    });
+    expect(getCompletedRunUsage([event(2, "run.failed", { provider_usage_summary: "invalid" })])).toEqual({
+      inputTokens: null, outputTokens: null,
+      providerUsage: { input: { status: "unknown" }, output: { status: "unknown" } },
+    });
+  });
 });

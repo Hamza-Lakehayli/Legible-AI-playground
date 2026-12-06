@@ -38,16 +38,21 @@ class ModelFixture(BaseHTTPRequestHandler):
             self.reply(413, {})
             return
         request = json.loads(self.rfile.read(length))
-        if request.get("tools") and not any(message["role"] == "tool" for message in request["messages"]):
+        tool_request = request.get("tools") and not any(message["role"] == "tool" for message in request["messages"])
+        if tool_request:
             message = {"role": "assistant", "tool_calls": [{
                 "id": "fixture-refund", "type": "function",
                 "function": {"name": "orders_refund", "arguments": '{"order_id":"4821","amount":"49.90"}'},
             }]}
         else:
             message = {"role": "assistant", "content": "Fixture refund reviewed."}
+        usage = {"prompt_tokens": 4, "completion_tokens": 2}
+        if self.path.startswith("/openai/") and tool_request:
+            usage.pop("prompt_tokens")
+        if self.path.startswith("/openrouter/"):
+            usage.pop("completion_tokens")
         self.reply(200, {"model": request["model"], "provider": "OpenAI",
-                         "choices": [{"message": message}],
-                         "usage": {"prompt_tokens": 4, "completion_tokens": 2}})
+                         "choices": [{"message": message}], "usage": usage})
 
     def log_message(self, *_):
         pass
