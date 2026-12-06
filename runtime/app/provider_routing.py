@@ -55,10 +55,15 @@ class RunInference(BaseModel):
 inference_binding: ContextVar[RunInference | None] = ContextVar("inference_binding", default=None)
 
 
+def funding_authorized(claims: dict, mode: Funding) -> bool:
+    modes = claims.get("funding_modes", ["hosted_free"])
+    return (isinstance(modes, list)
+            and all(value in ("hosted_free", "byok") for value in modes)
+            and mode in modes)
+
+
 async def pin_selection(conn, settings, claims, mode: Funding, selection, *, tools: bool, overrides=()):
-    modes = claims.get("funding_modes")
-    if mode == "byok" and (not getattr(settings, "byok_enabled", False) or not isinstance(modes, list) or
-                           "byok" not in modes or any(value not in ("byok", "hosted_free") for value in modes)):
+    if mode == "byok" and not getattr(settings, "byok_enabled", False):
         raise ProviderUnavailable("BYOK is unavailable for this workspace.")
     available = [r for r in approved_routes(settings, mode) if r.supports_tools or not tools]
     if mode == "hosted_free":

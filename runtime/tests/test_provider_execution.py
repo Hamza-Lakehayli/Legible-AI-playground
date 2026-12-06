@@ -57,6 +57,7 @@ def test_paid_secondary_requires_independent_approval():
     ({"funding_modes": None}, "hosted_free", 403),
     ({"funding_modes": ["hosted_free", []]}, "hosted_free", 403),
     ({"funding_modes": []}, "hosted_free", 403),
+    ({}, "byok", 403), ({"funding_modes": ["hosted_free"]}, "byok", 403),
 ])
 def test_funding_scope_applies_to_new_signed_admissions(monkeypatch, scope, mode, status):
     from fastapi.testclient import TestClient
@@ -204,10 +205,11 @@ def test_funding_ledgers_and_vault_stay_separate_on_real_database(monkeypatch):
         monkeypatch.setattr(model_requests.httpx, "AsyncClient",
                             lambda **kwargs: client_class(transport=httpx.MockTransport(provider), **kwargs))
 
-        def signed(purpose="run", ws=workspace, who=actor, **claims):
+        def signed(purpose="run", ws=workspace, who=actor, modes=None, **claims):
             now = int(time.time())
             return _auth(_token(key, ws, sub=who, purpose=purpose, aud="legible-runtime", iat=now,
-                                exp=now + 30, funding_modes=["hosted_free", "byok"], **claims))
+                                exp=now + 30, funding_modes=["hosted_free", "byok"] if modes is None else modes,
+                                **claims))
 
         start_graph = {"nodes": [{"id": "s", "type": "start"},
                                  {"id": "m", "type": "llm", "config": {"prompt": "{{input}}"}},
@@ -235,7 +237,7 @@ def test_funding_ledgers_and_vault_stay_separate_on_real_database(monkeypatch):
                 request = {**run_body, "funding_mode": "byok", "model_selection": selection, "request_id": str(uuid4())}
                 foreign = await client.post("/runs", headers=signed(who=outsider), json=request)
                 assert foreign.status_code == 422
-                started = await client.post("/runs", headers=signed(), json=request)
+                started = await client.post("/runs", headers=signed(modes=["byok"]), json=request)
                 assert started.status_code == 201, started.text
                 trace = await terminal(client, started.json()["run_id"])
                 assert "run.completed" in trace and "byok" in trace and CANARY not in trace
@@ -297,7 +299,7 @@ def test_funding_ledgers_and_vault_stay_separate_on_real_database(monkeypatch):
                     assert "run.failed" in trace and "provider_unavailable" in trace and CANARY not in trace
                     assert trace.count("event: tool.completed") == 1
                     assert len(calls) == 3
-                replay = await client.post("/runs", headers=signed(), json=request)
+                replay = await client.post("/runs", headers=signed(modes=["hosted_free"]), json=request)
                 assert replay.status_code == 201 and replay.json() == {
                     "run_id": started.json()["run_id"], "status": "completed",
                 }

@@ -27,7 +27,7 @@ from langsmith import tracing_context
 from .workspace_policy import change_policy, policy_summary, read_policy
 from .hosted_budget import reserve_attempt
 from .provider_connections import router as provider_router
-from .provider_routing import ModelSelection, RunInference, dispatch_targets, inference_binding, pin_selection
+from .provider_routing import ModelSelection, RunInference, dispatch_targets, funding_authorized, inference_binding, pin_selection
 from .providers import Funding, approved_routes
 from .builder import (
     AgentSpec,
@@ -891,6 +891,8 @@ async def start_run(request: Request) -> dict:
                     if existing["request_digest"] != digest:
                         raise HTTPException(409, "Request ID already belongs to a different run request")
                     return {"run_id": existing["id"], "status": existing["status"]}
+            if not funding_authorized(claims, mode):
+                raise HTTPException(403, "This grant does not authorize the selected funding mode.")
             admission_query = ("SELECT accepting FROM runtime.admission_control" if mode == "byok"
                                else "SELECT accepting AND billing_safe FROM runtime.admission_control")
             if await conn.fetchval(admission_query) is not True:
