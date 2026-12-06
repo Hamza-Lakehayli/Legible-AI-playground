@@ -4,7 +4,7 @@ import { ScrollText } from "lucide-react";
 import { requireSession } from "@/lib/session";
 import { getWorkspaceForUser } from "@/lib/data/workspace";
 import { listRuns } from "@/lib/data/runs";
-import { EmptyState, MilestoneNote } from "@/components/dashboard/empty-state";
+import { EmptyState } from "@/components/dashboard/empty-state";
 
 export const metadata: Metadata = {
   title: "Runs",
@@ -27,47 +27,43 @@ export default async function RunsPage() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Runs</h1>
         <p className="mt-1 text-sm text-muted">
-          Every playground run for this workspace, newest first.
+          Latest 20 runs for this workspace, newest first.
         </p>
       </div>
 
       <div className="overflow-hidden rounded-panel border border-line bg-surface">
         {runs.length === 0 ? (
-          <>
-            <EmptyState
-              icon={ScrollText}
-              title="No runs recorded"
-              detail="Runs appear here the moment a demo executes — with status, demo name, and token totals. Filters in the URL arrive with milestone 4."
-              action={{ label: "Preview the demos", href: "/playground" }}
-            />
-            <MilestoneNote milestone="M4">
-              filterable table with demo/status/date, pagination, run detail
-              with replay →
-            </MilestoneNote>
-          </>
+          <EmptyState
+            icon={ScrollText}
+            title="No runs recorded"
+            detail="Start a workflow in the Playground to see its status and recorded token usage here."
+            action={{ label: "Open Playground", href: "/playground" }}
+          />
         ) : (
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-line text-left">
-                <th className="px-6 py-3 font-medium text-muted">Run</th>
-                <th className="px-6 py-3 font-medium text-muted">Demo</th>
-                <th className="px-6 py-3 font-medium text-muted">Status</th>
-                <th className="px-6 py-3 font-medium text-muted">Tokens</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-line">
-              {runs.map((run) => (
-                <tr key={run.id}>
-                  <td className="px-6 py-3 font-mono text-xs">{run.id}</td>
-                  <td className="px-6 py-3">{run.demo}</td>
-                  <td className="px-6 py-3 font-mono text-xs">{run.status}</td>
-                  <td className="px-6 py-3 font-mono text-xs text-muted">
-                    {run.tokensIn} in / {run.tokensOut} out
-                  </td>
+          <div role="region" aria-label="Latest runs table" tabIndex={0} className="overflow-x-auto focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-line text-left">
+                  <th scope="col" className="px-6 py-3 font-medium text-muted">Run</th>
+                  <th scope="col" className="px-6 py-3 font-medium text-muted">Workflow</th>
+                  <th scope="col" className="px-6 py-3 font-medium text-muted">Status</th>
+                  <th scope="col" className="px-6 py-3 font-medium text-muted">Tokens</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-line">
+                {runs.map((run) => (
+                  <tr key={run.id}>
+                    <td className="px-6 py-3 font-mono text-xs">{run.id}</td>
+                    <td className="px-6 py-3">{run.demo}</td>
+                    <td className="px-6 py-3 font-mono text-xs">{run.status}</td>
+                    <td className="px-6 py-3 font-mono text-xs text-muted">
+                      {run.tokensIn} in / {run.tokensOut} out
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
     </div>

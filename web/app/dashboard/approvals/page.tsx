@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { ShieldCheck } from "lucide-react";
-import { EmptyState, MilestoneNote } from "@/components/dashboard/empty-state";
+import { ButtonLink } from "@/components/ui/button";
 import { requireSession } from "@/lib/session";
 
 export const metadata: Metadata = {
@@ -18,22 +18,19 @@ export default async function ApprovalsPage() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Approvals</h1>
         <p className="mt-1 text-sm text-muted">
-          High-risk actions pause here until a human decides. Every decision is
-          recorded with who and when.
+          Review decisions inside your active Playground run.
         </p>
       </div>
 
-      <div className="overflow-hidden rounded-panel border border-line bg-surface">
-        <EmptyState
-          icon={ShieldCheck}
-          title="No pending approvals"
-          detail="When a governed-agent run reaches a risky tool call, the decision panel opens here — approve, edit the arguments, or reject, with the policy reason attached."
-        />
-        <MilestoneNote milestone="M3">
-          pending items above history, resolve via Server Action, expiry after
-          10 minutes →
-        </MilestoneNote>
-      </div>
+      <section aria-labelledby="where-to-review" className="space-y-3 rounded-panel border border-line bg-surface p-6">
+        <ShieldCheck className="size-5 text-accent-ink" aria-hidden />
+        <h2 id="where-to-review" className="font-semibold">Where to review a tool call</h2>
+        <p className="max-w-prose text-sm/6 text-muted">
+          Return to the browser tab that started the run. If you reload that tab, the
+          Playground reconnects to the run so you can inspect the arguments and approve, edit, or reject.
+        </p>
+        <ButtonLink href="/playground" variant="secondary" size="sm">Open Playground</ButtonLink>
+      </section>
     </div>
   );
 }
