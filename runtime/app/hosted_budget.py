@@ -63,6 +63,13 @@ class Reservation:
                         """UPDATE runtime.provider_quota_reservations SET settled_tokens=$2
                            WHERE attempt_id=$1 AND settled_tokens IS NULL""", self.attempt_id, sum(counts),
                     )
+                else:
+                    await conn.execute(
+                        """UPDATE runtime.hosted_model_attempts
+                           SET input_tokens=coalesce(input_tokens,$2), output_tokens=coalesce(output_tokens,$3)
+                           WHERE id=$1 AND settled_microusd IS NULL""",
+                        self.attempt_id, *counts,
+                    )
         if anomalous:
             raise HostedBudgetError(_RECONCILIATION_MESSAGE)
 

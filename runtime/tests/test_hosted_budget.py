@@ -163,10 +163,10 @@ def test_independent_cap_rejects_before_provider_and_ledger_write(monkeypatch, b
 
 
 @pytest.mark.parametrize(("usage", "expected"), [
-    ({"prompt_tokens": 5000}, (5000, None, True, False, False, False)),
-    ({"completion_tokens": 1200, "prompt_tokens": True}, (None, 1200, False, True, False, False)),
+    ({"prompt_tokens": 5000}, (5000, 0, True, False, False, False)),
+    ({"completion_tokens": 1200, "prompt_tokens": True}, (1000, 1200, False, True, False, False)),
     ({"prompt_tokens": 1001, "completion_tokens": 1002}, (1001, 1002, True, True, False, False)),
-    ({"prompt_tokens": 10**30, "completion_tokens": -1}, (2**63 - 1, None, True, False, True, False)),
+    ({"prompt_tokens": 10**30, "completion_tokens": -1}, (2**63 - 1, 0, True, False, True, False)),
 ])
 def test_known_overage_pauses_and_retains_evidence(monkeypatch, usage, expected):
     url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
@@ -194,9 +194,11 @@ def test_known_overage_pauses_and_retains_evidence(monkeypatch, usage, expected)
             )
             reservation = await reserve_attempt(pool, settings, run, owner, "primary", 700)
             await reservation.settle({"prompt_tokens": 1000})
-            assert await pool.fetchval(
-                "SELECT settled_microusd FROM runtime.hosted_model_attempts WHERE id=$1", reservation.attempt_id,
-            ) is None
+            await reservation.settle({"completion_tokens": 0})
+            assert tuple(await pool.fetchrow(
+                "SELECT input_tokens,output_tokens,settled_microusd FROM runtime.hosted_model_attempts WHERE id=$1",
+                reservation.attempt_id,
+            )) == (1000, 0, None)
             original = Reservation._record_anomaly
 
             async def fail_after_write(self, *args):
@@ -211,7 +213,7 @@ def test_known_overage_pauses_and_retains_evidence(monkeypatch, usage, expected)
                 "SELECT count(*) FROM runtime.hosted_budget_anomalies WHERE attempt_id=$1", reservation.attempt_id,
             ) == 0
             assert await pool.fetchrow("SELECT accepting,billing_safe FROM runtime.admission_control") == flags
-            if expected[0] is not None and expected[1] is not None:
+            if expected[2] and expected[3]:
                 # A later correction must restore the effective full hold.
                 await reservation.settle({"prompt_tokens": 50, "completion_tokens": 20})
             with pytest.raises(HostedBudgetError, match="reconciliation"):
