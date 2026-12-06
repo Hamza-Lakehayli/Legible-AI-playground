@@ -1,10 +1,8 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
-import { CreditCard } from "lucide-react";
 import { requireSession } from "@/lib/session";
 import { getWorkspaceForUser } from "@/lib/data/workspace";
 import { getEntitlements } from "@/lib/entitlements";
-import { EmptyState, MilestoneNote } from "@/components/dashboard/empty-state";
 
 export const metadata: Metadata = {
   title: "Billing",
@@ -27,8 +25,7 @@ export default async function BillingPage() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Billing</h1>
         <p className="mt-1 text-sm text-muted">
-          Plan, invoices, and consulting orders. Test mode only — nothing is
-          ever charged.
+          View the plan and daily run allowance for your workspace.
         </p>
       </div>
 
@@ -50,23 +47,11 @@ export default async function BillingPage() {
             </div>
           ))}
         </div>
-        <p className="border-t border-line px-6 py-3 text-xs/5 text-muted">
-          Subscriptions mirror Polar via webhooks; upgrades and cancellations
-          go through the Polar customer portal.
+        <p className="border-t border-line px-6 py-3 text-sm/6 text-muted">
+          Paid plans are not available yet.
         </p>
       </section>
 
-      <div className="overflow-hidden rounded-panel border border-line bg-surface">
-        <EmptyState
-          icon={CreditCard}
-          title="No invoices or orders yet"
-          detail="Invoices appear after a Polar sandbox checkout; consulting orders appear after a one-off checkout. Both are webhook-driven and idempotent."
-        />
-        <MilestoneNote milestone="M6">
-          Polar checkout, customer portal, webhook mirror, entitlements
-          revalidation →
-        </MilestoneNote>
-      </div>
     </div>
   );
 }

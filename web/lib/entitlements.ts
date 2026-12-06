@@ -16,10 +16,12 @@ export type Entitlements = {
   priorityQueue: boolean;
 };
 
+export const FREE_RUNS_PER_DAY = 15;
+
 const FREE: Entitlements = {
   plan: "free",
   status: "free",
-  runsPerDay: 15,
+  runsPerDay: FREE_RUNS_PER_DAY,
   historyDays: 7,
   priorityQueue: false,
 };
