@@ -100,6 +100,24 @@ database, run `python migrate.py` from `runtime/`, then `pnpm db:migrate` from
 `pnpm test` from `web/` with `REQUIRE_TEST_DATABASE=1`. A regular run without
 these variables skips database integration cases; CI requires them.
 
+### Three-run pilot verification
+
+On an idle disposable `legible_test` DB on `127.0.0.1`, set `DATABASE_URL` and
+run `python scripts/verify_three_runs.py --fixture`. The harness starts one
+loopback runtime instance and a delayed provider. It runs ten batches for each
+topology and verifies overlap, streaming, approval/reconnect, idempotent
+retry, and overflow. Use `--port` if loopback port 8017 is occupied.
+
+For an authorized real-provider check, run against a separate loopback staging
+runtime or a local tunnel to isolated staging. Set
+`LEGIBLE_AUTHORIZE_PROVIDER_SMOKE=true`; put JSON arrays of three fresh signed
+staging tokens in `LEGIBLE_SMOKE_SHARED_TOKENS` (same workspace, the same token
+can be reused) and `LEGIBLE_SMOKE_SPLIT_TOKENS` (three workspaces), out of shell
+history and repo files. Run `python scripts/verify_three_runs.py --provider-smoke
+--port 8017`. This runs one batch per topology and captures model-step windows,
+not upstream request timestamps. Correlate operator-side upstream, host and DB
+metrics for staging sign-off. Never point either check at production.
+
 ## Migrations
 
 ```bash
