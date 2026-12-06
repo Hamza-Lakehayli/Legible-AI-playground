@@ -3,11 +3,12 @@
 async function verifyHistoricalSource(current) {
   const base = "http://127.0.0.1:3001";
   const older = `run_${"1".repeat(32)}`;
+  const downgradedRun = `run_${"5".repeat(32)}`;
   const foreignAuthor = `run_${"3".repeat(32)}`;
   const missing = `run_${"4".repeat(32)}`;
   function check(condition, message) { if (!condition) throw new Error(message); }
   for (const width of [1440, 390]) {
-    for (const tier of ["paid", "free"]) {
+    for (const tier of ["paid", "downgraded", "free"]) {
       const context = await current.context().browser().newContext({
         viewport: { width, height: 900 }, reducedMotion: "reduce",
       });
@@ -33,19 +34,29 @@ async function verifyHistoricalSource(current) {
           check(response.status() === 403, "Foreign Free user received source");
           continue;
         }
+        const runId = tier === "paid" ? older : downgradedRun;
+        const sourceUrl = `${base}/api/playground/runs/${runId}/source`;
         await page.goto(`${base}/dashboard/runs`);
-        const row = main.getByRole("row").filter({ hasText: older });
+        const row = main.getByRole("row").filter({ hasText: runId });
         await row.getByRole("link", { name: "View recorded Python" }).click();
         await main.getByRole("heading", { name: "Recorded Python" }).waitFor();
         check(reads === 0, "History automatically read source");
-        const access = await page.request.get(`${base}/api/playground/runs/${older}/source`);
-        if (access.status() === 403) {
+        const access = await page.request.get(sourceUrl);
+        if (tier === "downgraded") {
+          check(access.status() === 403, "Downgraded author must receive 403");
+          await page.getByText("free · 10 runs per week", { exact: true }).waitFor();
+          const denial = await access.json();
+          check(denial.code === "paid_feature_required" && Object.keys(denial).length === 1,
+            "Downgraded author received unexpected source response");
           await main.getByRole("button", { name: "Reveal Python" }).click();
           await main.getByRole("link", { name: "View plans" }).waitFor();
           check(await main.locator('pre[aria-label="Generated Python"]').count() === 0, "Downgrade exposed source");
+          check(await main.getByRole("button", { name: "Copy Python" }).count() === 0, "Downgrade exposed copy");
+          check(reads === 1 && mutations === 0, "Denied reveal must perform one read and no mutations");
           continue;
         }
-        check(access.ok(), "Historical source fetch failed");
+        check(access.status() === 200, "Paid author must receive 200");
+        await page.getByText("pro · 60 runs per day", { exact: true }).waitFor();
         const expected = await access.text();
         check(expected === '# Recorded synthetic workflow 1\nprint("fixture")\n', "Historical source is not the older snapshot");
         await main.getByRole("button", { name: "Reveal Python" }).click();
