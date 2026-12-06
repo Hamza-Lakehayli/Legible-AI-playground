@@ -15,6 +15,7 @@ export type RuntimeRun = {
   status: string;
   tokensIn: number;
   tokensOut: number;
+  providerUsageSummary: unknown;
   startedAt: Date;
   endedAt: Date | null;
 };
@@ -54,6 +55,7 @@ export async function listRuns(
       status: runtimeRuns.status,
       tokensIn: runtimeRuns.tokensIn,
       tokensOut: runtimeRuns.tokensOut,
+      providerUsageSummary: runtimeRuns.providerUsageSummary,
       startedAt: runtimeRuns.startedAt,
       endedAt: runtimeRuns.endedAt,
     })

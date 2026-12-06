@@ -4,7 +4,8 @@ import Link from "next/link";
 import { ScrollText } from "lucide-react";
 import { requireSession } from "@/lib/session";
 import { getWorkspaceForUser } from "@/lib/data/workspace";
-import { listRuns } from "@/lib/data/runs";
+import { listRuns, type RuntimeRun } from "@/lib/data/runs";
+import { describeProviderUsage, parseProviderUsage } from "@/lib/provider-usage";
 import { EmptyState } from "@/components/dashboard/empty-state";
 
 export const metadata: Metadata = {
@@ -13,6 +14,17 @@ export const metadata: Metadata = {
 };
 
 export const instant = false;
+
+function runUsage(run: RuntimeRun) {
+  if (run.providerUsageSummary !== null) {
+    const summary = parseProviderUsage(run.providerUsageSummary);
+    return <>
+      <div>Input: {describeProviderUsage(summary.input)}</div>
+      <div>Output: {describeProviderUsage(summary.output)}</div>
+    </>;
+  }
+  return run.endedAt ? `${run.tokensIn} in / ${run.tokensOut} out` : "—";
+}
 
 export default async function RunsPage() {
   const session = await requireSession();
@@ -64,7 +76,7 @@ export default async function RunsPage() {
                     <td className="px-6 py-3">{run.demo}</td>
                     <td className="px-6 py-3 font-mono text-xs">{run.status}</td>
                     <td className="px-6 py-3 font-mono text-xs text-muted">
-                      {run.tokensIn} in / {run.tokensOut} out
+                      {runUsage(run)}
                     </td>
                   </tr>
                 ))}

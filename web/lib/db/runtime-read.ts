@@ -19,6 +19,7 @@ export const runs = runtime.table("runs", {
   model: text("model"),
   tokensIn: integer("tokens_in").notNull().default(0),
   tokensOut: integer("tokens_out").notNull().default(0),
+  providerUsageSummary: jsonb("provider_usage_summary"),
   startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
   endedAt: timestamp("ended_at", { withTimezone: true }),
 });
