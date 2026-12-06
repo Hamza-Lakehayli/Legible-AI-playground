@@ -17,11 +17,55 @@ from app.demos import governed_agent
 from app.hosted_budget import reserve_attempt
 from app.provider_connections import CredentialScope, decrypt_key, encrypt_key
 from app.provider_cooldowns import active_cooldown, cooldown_scope, record_cooldown, retry_deadline
+from app.provider_usage import provider_usage_summary
 from app.providers import Route, adapter_for, approved_routes
 from tests.test_runs import _Pool, _async_value, _auth, _b64, _no_op, _token
 
 
 CANARY = "synthetic-user-provider-key-NOT-REAL"
+
+
+def test_usage_summary_distinguishes_unknown_partial_zero_and_other_funding():
+    url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("A disposable legible_test database is required")
+    assert urlsplit(url).path == "/legible_test"
+
+    async def scenario():
+        conn = await asyncpg.connect(url)
+        run_id = f"usage_{uuid4().hex}"
+        zero = {"status": "reported", "known_tokens": 0}
+        unknown = {"status": "unknown", "known_tokens": None}
+        try:
+            assert await provider_usage_summary(conn, run_id, "byok", completed=True) == {"input": zero, "output": zero}
+            for in_tokens, out_tokens, outcome in [(None, None, "not_dispatched"), (0, None, "usage_unknown")]:
+                await conn.execute(
+                    """INSERT INTO runtime.byok_model_attempts
+                       (id,run_id,provider_id,model_id,revision,reserved_tokens,input_tokens,output_tokens,outcome)
+                       VALUES ($1,$2,'openai','fixture','v1',8192,$3,$4,$5)""",
+                    uuid4(), run_id, in_tokens, out_tokens, outcome,
+                )
+            assert await provider_usage_summary(conn, run_id, "byok", completed=True) == {
+                "input": zero, "output": unknown,
+            }
+            for in_tokens, out_tokens in [(None, None), (10, 4)]:
+                await conn.execute(
+                    """INSERT INTO runtime.hosted_model_attempts
+                       (id,run_id,workspace_id,month,model,provider_id,clearance_revision,tariff,reserved_microusd,
+                        input_tokens,output_tokens)
+                       VALUES ($1,$2,$3,current_date,'fixture','groq','v1','verified_zero',0,$4,$5)""",
+                    uuid4(), run_id, uuid4(), in_tokens, out_tokens,
+                )
+            assert await provider_usage_summary(conn, run_id, "hosted_free", completed=True) == {
+                "input": {"status": "partial", "known_tokens": 10},
+                "output": {"status": "partial", "known_tokens": 4},
+            }
+        finally:
+            await conn.execute("DELETE FROM runtime.byok_model_attempts WHERE run_id=$1", run_id)
+            await conn.execute("DELETE FROM runtime.hosted_model_attempts WHERE run_id=$1", run_id)
+            await conn.close()
+
+    asyncio.run(scenario())
 
 
 def test_cooldown_store_parses_retry_after_without_early_release():
@@ -439,6 +483,10 @@ def test_funding_ledgers_and_credential_handoff_on_real_database(monkeypatch):
                 assert foreign_list.json() == {"connections": []}
                 selection = {"provider_id": "openai", "model_id": "fixture-chat", "connection_id": connection}
                 request = {**run_body, "funding_mode": "byok", "model_selection": selection, "request_id": str(uuid4())}
+                stale = await client.post("/runs", headers=signed(), json={
+                    **request, "model_selection": {**selection, "connection_generation": 2},
+                })
+                assert stale.status_code == 422 and not calls
                 foreign = await client.post("/runs", headers=signed(who=outsider), json=request)
                 assert foreign.status_code == 422
                 started = await client.post("/runs", headers=signed(modes=["byok"]), json=request)
