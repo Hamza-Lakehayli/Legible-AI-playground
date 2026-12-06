@@ -16,6 +16,15 @@ it("explains recognized guardrail categories without echoing upstream diagnostic
 });
 
 describe("runtime client", () => {
+  it("treats the operator drain as a confirmed rejected start", async () => {
+    const request = vi.fn().mockResolvedValue(Response.json({
+      detail: { code: "admissions_paused", message: "New runs are temporarily paused." },
+    }, { status: 503 }));
+    await expect(createRunClient(request).createRun(token(), { input: "fixture" }))
+      .rejects.toThrow("New runs are temporarily paused.");
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
   it("checks connectivity without minting a token or creating runs", async () => {
     const request = vi.fn().mockRejectedValueOnce(new Error("offline"))
       .mockResolvedValue(new Response(JSON.stringify({ ok: true })));

@@ -132,7 +132,7 @@ async function verifyProductionJourney(current) {
     await main.getByRole("link", { name: "Open Playground", exact: true }).click();
     await screen("Workflow Playground");
     await agent.getByText("Refund fixture review", { exact: true }).waitFor();
-    await input.fill("Review the refund for seeded order 4821.");
+    await input.fill("Review the refund for seeded order 4821. Synthetic contact: canary@example.test.");
     await run.click();
     const approve = page.getByRole("button", { name: "Approve as proposed", exact: true });
     await approve.waitFor();
@@ -144,6 +144,8 @@ async function verifyProductionJourney(current) {
     await main.getByRole("link", { name: "Open Playground" }).click();
     await approve.click();
     const deck = page.getByRole("region", { name: "Run deck" });
+    await deck.getByText("Guardrails v1", { exact: true }).click();
+    await deck.getByText(/Run input: Email address · Masked/).waitFor();
     await deck.getByRole("tab", { name: "Output" }).click();
     await deck.getByRole("tabpanel", { name: "Output" }).getByText("Fixture refund reviewed.", { exact: true }).waitFor();
     await deck.getByRole("tab", { name: "Usage" }).click();

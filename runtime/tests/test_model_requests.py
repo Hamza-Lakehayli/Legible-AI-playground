@@ -37,6 +37,30 @@ def test_fallback_is_attributed(monkeypatch, status):
     ]}
 
 
+def test_each_fallback_attempt_needs_a_new_budget_reservation(monkeypatch):
+    calls, reservations = [], []
+
+    async def handler(request):
+        calls.append(json.loads(request.content)["model"])
+        return httpx.Response(503)
+
+    async def reserve(model, _max_tokens):
+        reservations.append(model)
+        if model == "secondary":
+            raise models.HostedBudgetError("budget reached")
+        return None
+
+    setup_client(monkeypatch, handler, fallback_model="secondary")
+    token = models.reserve_hosted_attempt.set(reserve)
+    try:
+        with pytest.raises(models.HostedBudgetError, match="budget reached"):
+            run()
+    finally:
+        models.reserve_hosted_attempt.reset(token)
+    assert reservations == ["primary", "secondary"]
+    assert calls == ["primary"]
+
+
 @pytest.mark.parametrize("status", [400, 401, 403, 422])
 def test_non_retryable_errors_are_sanitized(monkeypatch, status):
     calls = []
