@@ -13,7 +13,7 @@ from langchain_core.runnables import RunnableLambda
 
 from .config import get_settings
 from .guardrails import MAX_BYTES, GuardrailBlocked, checked, current_guardrails
-from .providers import ChatAdapter, ModelRequest, ModelResponse
+from .providers import ChatAdapter, ModelRequest, ModelResponse, ServingIdentityMismatch
 
 
 class ModelRequestError(RuntimeError):
@@ -230,7 +230,14 @@ async def _request_with_budget(body: ModelRequest, *, extension: float = 0) -> M
                             if reservation is not None and isinstance(result, dict):
                                 await reservation.settle(result.get("usage"))
                             target.adapter.validate_identity(result, model)
-                            raw = result["choices"][0]["message"]
+                            choice = result["choices"][0]
+                            raw = choice.get("message")
+                            if target.adapter.provider != "legacy" and (
+                                choice.get("finish_reason") == "content_filter"
+                                or isinstance(raw, dict) and raw.get("refusal")
+                            ):
+                                attempt.update(error="provider refusal", outcome="failed")
+                                raise ModelRequestError("The provider declined this model request.", attempts)
                             if not isinstance(raw, dict):
                                 raise TypeError
                             message = _safe_message(raw, "model_output", provider_response=True)
@@ -238,6 +245,9 @@ async def _request_with_budget(body: ModelRequest, *, extension: float = 0) -> M
                             served = checked(served, "model_output") if isinstance(served, str) else None
                         except GuardrailBlocked:
                             raise
+                        except ServingIdentityMismatch:
+                            attempt.update(error="serving identity mismatch", outcome="failed")
+                            raise ModelRequestError("The provider returned an unapproved serving identity.", attempts) from None
                         except (ValueError, TypeError, KeyError, IndexError, RecursionError, AttributeError):
                             reason = "invalid model response"
                         else:
@@ -261,7 +271,7 @@ async def _request_with_budget(body: ModelRequest, *, extension: float = 0) -> M
                                     attempt["latency_ms"] = round((asyncio.get_running_loop().time() - started) * 1000)
                                     trace["provider"] = target.adapter.provider
                                     trace["usage_status"] = "reported" if len(usage) == 2 else "unknown"
-                                    finish = result["choices"][0].get("finish_reason")
+                                    finish = choice.get("finish_reason")
                                     if finish in ("stop", "length", "tool_calls", "content_filter"):
                                         trace["finish_reason"] = finish
                                 return {"choices": [{"message": message}], "usage": usage, "_trace": trace}

@@ -34,6 +34,10 @@ class ModelResponse(TypedDict):
     _trace: dict
 
 
+class ServingIdentityMismatch(ValueError):
+    """The provider returned an unapproved model or serving identity."""
+
+
 @dataclass(frozen=True)
 class Price:
     input_microusd_per_million: int
@@ -186,11 +190,11 @@ class ChatAdapter:
         dated = self.provider == "openai" and isinstance(reported, str) and re.fullmatch(
             re.escape(model) + r"-\d{4}-\d{2}-\d{2}", reported)
         if reported != model and not dated:
-            raise ValueError("Unexpected serving model")
+            raise ServingIdentityMismatch("Unexpected serving model")
         if self.provider == "openrouter":
             provider = result.get("provider")
             if not isinstance(provider, str) or provider.casefold() != (self.serving_name or "").casefold():
-                raise ValueError("Unexpected gateway upstream")
+                raise ServingIdentityMismatch("Unexpected gateway upstream")
 
 
 def adapter_for(route: Route) -> ChatAdapter:
