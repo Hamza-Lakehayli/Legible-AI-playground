@@ -3,14 +3,16 @@
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from .config import get_settings
 from .hosted_budget import reserve_attempt
-from .model_requests import DispatchTarget, ProviderUnavailable
+from .model_requests import DispatchTarget, ProviderRateLimited, ProviderUnavailable
 from .provider_connections import CredentialScope, active_connection, credential_handoff
+from .provider_cooldowns import active_cooldown, cooldown_scope, record_cooldown
 from .providers import Funding, Provider, Route, adapter_for, approved_routes
 
 
@@ -151,7 +153,8 @@ def dispatch_targets(pool, run_id, owner, binding: RunInference):
         targets.append(DispatchTarget(
             route.model_id, adapter_for(route), route.max_input_tokens, route.max_output_tokens,
             _authority(pool, run_id, owner, binding, route, secondary=secondary), override=override,
-            handoff=_byok_handoff(run_id, owner) if binding.mode == "byok" else None,
+            handoff=_byok_handoff(run_id, owner, _cooldown_key(binding, route)) if binding.mode == "byok" else None,
+            record_rate_limit=partial(record_cooldown, pool, _cooldown_key(binding, route)),
         ))
     return tuple(targets)
 
@@ -160,12 +163,23 @@ _OWNED_RUN = """SELECT workspace_id,user_id FROM runtime.runs WHERE id=$1 AND wo
                 AND lease_until>clock_timestamp() AND status='running'"""
 
 
-def _byok_handoff(run_id, owner):
+def _cooldown_key(binding, route):
+    return cooldown_scope(binding.mode, route, binding.connection, binding.generation)
+
+
+async def _require_no_cooldown(database, key):
+    retry_at = await active_cooldown(database, key)
+    if retry_at is not None:
+        raise ProviderRateLimited(retry_at)
+
+
+def _byok_handoff(run_id, owner, key):
     @asynccontextmanager
     async def handoff(attempt):
         async def check(conn):
             if not await conn.fetchrow(_OWNED_RUN, run_id, owner):
                 raise ProviderUnavailable("The run no longer owns permission to call the model.")
+            await _require_no_cooldown(conn, key)
 
         started = False
         try:
@@ -185,6 +199,7 @@ def _authority(pool, run_id, owner, binding, route, *, secondary=False):
         settings = get_settings()
         if route not in approved_routes(settings, binding.mode) or secondary and not _fallback_allowed(route):
             raise ProviderUnavailable("The pinned provider route is unavailable.")
+        await _require_no_cooldown(pool, _cooldown_key(binding, route))
         if binding.mode == "hosted_free":
             secret = settings.hosted_provider_keys.get(route.provider_id)
             if not secret:

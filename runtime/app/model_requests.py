@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
@@ -41,6 +42,16 @@ class ProviderCapacityUnavailable(ProviderUnavailable):
     """The route was refused before dispatch by the shared capacity meter."""
 
 
+class ProviderRateLimited(ProviderUnavailable):
+    def __init__(self, retry_at: datetime | None):
+        self.retry_at = retry_at
+        super().__init__("The provider is rate limiting requests. Try again after the retry window.")
+
+    def public(self):
+        return {"code": "provider_rate_limited", "message": str(self),
+                **({"retry_at": self.retry_at.isoformat()} if self.retry_at else {})}
+
+
 @dataclass(frozen=True)
 class DispatchTarget:
     model: str
@@ -50,6 +61,7 @@ class DispatchTarget:
     authorize: Callable[[int], Awaitable[tuple[str | None, Any]]]
     override: bool = False
     handoff: Callable[[Any], AbstractAsyncContextManager[str]] | None = None
+    record_rate_limit: Callable[[str | None], Awaitable[datetime]] | None = None
 
 
 inference_targets: ContextVar[tuple[DispatchTarget, ...] | None] = ContextVar("inference_targets", default=None)
@@ -221,6 +233,11 @@ async def _request_with_budget(body: ModelRequest, *, extension: float = 0) -> M
                                 data = await _bounded_reply(response)
                     except httpx.HTTPStatusError as exc:
                         status = exc.response.status_code
+                        if status == 429 and target.adapter.provider != "legacy":
+                            retry_at = None
+                            if target.record_rate_limit is not None:
+                                retry_at = await target.record_rate_limit(exc.response.headers.get("Retry-After"))
+                            raise ProviderRateLimited(retry_at) from None
                         reason = f"HTTP {status}"
                         retryable = (status == 429 and target.adapter.provider == "legacy") or 500 <= status < 600
                     except ProviderCapacityUnavailable:

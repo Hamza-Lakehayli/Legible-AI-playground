@@ -95,6 +95,7 @@ def test_paid_secondary_requires_independent_approval(monkeypatch):
         reservations.append(route.model_id)
 
     monkeypatch.setattr(provider_routing, "reserve_attempt", reserve)
+    monkeypatch.setattr(provider_routing, "active_cooldown", lambda *_: _async_value(None))
     targets = provider_routing.dispatch_targets(None, "fixture", uuid4(), binding)
     for target in targets:
         asyncio.run(target.authorize(700))
@@ -103,6 +104,79 @@ def test_paid_secondary_requires_independent_approval(monkeypatch):
     assert [t.model for t in provider_routing.dispatch_targets(None, "fixture", uuid4(), binding)] == ["free"]
     with pytest.raises(model_requests.ProviderUnavailable):
         asyncio.run(targets[1].authorize(700))
+
+
+def test_rate_limit_holds_dispatch_and_isolates_the_other_account(monkeypatch):
+    url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("A disposable legible_test database is required")
+    assert urlsplit(url).path == "/legible_test"
+
+    async def scenario():
+        pool = await asyncpg.create_pool(url, min_size=1, max_size=3)
+        workspace, actor, owner = uuid4(), uuid4(), uuid4()
+        first_scope, other_scope = str(uuid4()), str(uuid4())
+        run_id = f"cooldown_{uuid4().hex}"
+        settings = Settings(
+            hosted_provider_keys={"openai": CANARY, "groq": CANARY},
+            provider_routes=[fixture_route("openai", "primary", quota_scope=first_scope, priority=1),
+                             fixture_route("groq", "secondary", quota_scope=other_scope, priority=2)],
+        )
+        monkeypatch.setattr(provider_routing, "get_settings", lambda: settings)
+        requests = []
+
+        async def provider(request):
+            requests.append(json.loads(request.content)["model"])
+            if requests == ["primary"]:
+                return httpx.Response(429, headers={"Retry-After": "120"}, text="synthetic untrusted body")
+            return httpx.Response(200, json={"model": requests[-1], "choices": [{"message": {"content": "Fixture"}}],
+                                             "usage": {"prompt_tokens": 5, "completion_tokens": 0}})
+
+        client = httpx.AsyncClient
+        monkeypatch.setattr(model_requests.httpx, "AsyncClient",
+                            lambda **opts: client(transport=httpx.MockTransport(provider), **opts))
+
+        async def complete(selection=None, *, db=pool):
+            binding = await provider_routing.pin_selection(None, settings, {}, "hosted_free", selection, tools=False)
+            token = model_requests.inference_targets.set(provider_routing.dispatch_targets(db, run_id, owner, binding))
+            try:
+                return await model_requests._request_with_budget({"model": "fixture", "messages": []})
+            finally:
+                model_requests.inference_targets.reset(token)
+
+        try:
+            await pool.execute(
+                """INSERT INTO runtime.runs(id,workspace_id,user_id,demo,status,worker_id,lease_until)
+                   VALUES ($1,$2,$3,'governed-agent','running',$4,clock_timestamp()+interval '5 minutes')""",
+                run_id, workspace, actor, owner,
+            )
+            with pytest.raises(model_requests.ProviderRateLimited) as first:
+                await complete()
+            assert first.value.retry_at and requests == ["primary"]
+            assert tuple(await pool.fetchrow(
+                """SELECT tariff,settled_microusd FROM runtime.hosted_model_attempts WHERE run_id=$1""", run_id,
+            )) == ("verified_zero", None)
+            async with asyncpg.create_pool(url, min_size=1, max_size=1) as restarted:
+                with pytest.raises(model_requests.ProviderRateLimited):
+                    await complete(db=restarted)
+            assert requests == ["primary"]
+            other = provider_routing.ModelSelection(provider_id="groq", model_id="secondary")
+            await complete(other)
+            await pool.execute("UPDATE runtime.provider_cooldowns SET retry_at=clock_timestamp() WHERE scope=$1",
+                               first_scope)
+            await complete()
+            assert requests == ["primary", "secondary", "primary"]
+        finally:
+            await pool.execute("DELETE FROM runtime.provider_cooldowns WHERE scope=$1", first_scope)
+            await pool.execute(
+                """DELETE FROM runtime.provider_quota_reservations WHERE attempt_id IN
+                   (SELECT id FROM runtime.hosted_model_attempts WHERE run_id=$1)""", run_id,
+            )
+            await pool.execute("DELETE FROM runtime.hosted_model_attempts WHERE run_id=$1", run_id)
+            await pool.execute("DELETE FROM runtime.runs WHERE id=$1", run_id)
+            await pool.close()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(("scope", "mode", "status"), [
