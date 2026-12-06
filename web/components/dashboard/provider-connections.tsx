@@ -55,6 +55,10 @@ export function ProviderConnections() {
     setPending(true);
     try {
       const reply = await fetch(path, options);
+      if (reply.status === 409 && (await reply.json().catch(() => null))?.code === "connection_busy") {
+        setNotice("A request is being sent with this connection. Try the change again shortly.");
+        return;
+      }
       if (!reply.ok) throw new Error(reply.status === 429 ? "Too many requests. Try again later." : "Provider operation failed.");
       const result = await reply.json();
       setNotice(result.status && Object.hasOwn(labels, result.status) ? labels[result.status as keyof typeof labels] : success);

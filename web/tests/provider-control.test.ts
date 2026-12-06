@@ -19,6 +19,26 @@ vi.mock("@/lib/runtime-token", () => ({
 
 afterEach(() => vi.unstubAllGlobals());
 
+it("projects a busy mutation without exposing other upstream conflict details", async () => {
+  mocks.session.mockResolvedValue({ user: { id: "actor", workspaceId: "workspace" } });
+  mocks.workspace.mockResolvedValue({ id: "workspace" });
+  mocks.reserve.mockResolvedValue({ kind: "allowed" });
+  mocks.grant.mockReturnValue({ token: "internal-only-grant" });
+  const internal = vi.fn()
+    .mockResolvedValueOnce(Response.json({ code: "connection_busy", secret: "discard" }, { status: 409 }))
+    .mockResolvedValueOnce(Response.json({ detail: "internal-conflict" }, { status: 409 }));
+  vi.stubGlobal("fetch", internal);
+  const revoke = () => providerControl(new Request("https://app.example.test/api/providers/connections/id", {
+    method: "DELETE", headers: { Origin: "https://app.example.test" },
+  }), "revoke", "d13a6d0a-4e84-4230-8773-22adf0385178");
+  const busy = await revoke();
+  expect(busy.status).toBe(409);
+  expect(await busy.json()).toEqual({ code: "connection_busy" });
+  const other = await revoke();
+  expect(other.status).toBe(503);
+  expect(await other.json()).toEqual({ code: "provider_unavailable" });
+});
+
 it("rejects foreign origins and forwards a key only in the authenticated internal body", async () => {
   const key = "synthetic-provider-canary";
   const internal = vi.fn().mockResolvedValue(Response.json({

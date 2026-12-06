@@ -91,8 +91,14 @@ export async function providerControl(request: Request, operation: Operation, co
       body: save ? JSON.stringify({ api_key: save.api_key }) : undefined,
       cache: "no-store", redirect: "error", signal: AbortSignal.timeout(8000),
     });
-    if (!upstream.ok) return response(upstream.status === 404 ? 404 : upstream.status === 422 ? 422 : 503,
-      upstream.status === 404 ? "connection_missing" : upstream.status === 422 ? "invalid_connection" : "provider_unavailable");
+    if (!upstream.ok) {
+      if (upstream.status === 409 && (operation === "save" || operation === "revoke")) {
+        const body = await upstream.json().catch(() => null);
+        if (body?.code === "connection_busy") return response(409, "connection_busy");
+      }
+      return response(upstream.status === 404 ? 404 : upstream.status === 422 ? 422 : 503,
+        upstream.status === 404 ? "connection_missing" : upstream.status === 422 ? "invalid_connection" : "provider_unavailable");
+    }
     const data = await upstream.json();
     const safe = operation === "save" ? metadata(data) :
       operation === "list" ? { connections: data.connections.map(metadata) } :
