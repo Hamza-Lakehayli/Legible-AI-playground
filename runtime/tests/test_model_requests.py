@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 import json
 
 import httpx
@@ -187,6 +188,60 @@ def test_terminal_response_never_dispatches_a_fallback(monkeypatch, provider, ch
         assert "private refusal" not in str(failure.value)
     finally:
         models.inference_targets.reset(token)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_handoff_covers_send_and_releases_before_body(monkeypatch, cancel):
+    async def scenario():
+        active = False
+        sent = asyncio.Event()
+
+        @asynccontextmanager
+        async def handoff(reservation):
+            nonlocal active
+            assert reservation is None
+            active = True
+            try:
+                yield "fixture"
+            finally:
+                active = False
+
+        class Body(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                assert not active
+                yield json.dumps({"model": "primary", **_COMPLETION}).encode()
+
+        async def handler(request):
+            assert active and request.headers["Authorization"] == "Bearer fixture"
+            sent.set()
+            if cancel:
+                await asyncio.Future()
+            return httpx.Response(200, stream=Body())
+
+        async def authorize(_):
+            return None, None
+
+        client = httpx.AsyncClient
+        monkeypatch.setattr(models.httpx, "AsyncClient",
+                            lambda **opts: client(transport=httpx.MockTransport(handler), **opts))
+        token = models.inference_targets.set((models.DispatchTarget(
+            "primary", models.ChatAdapter("openai", "https://fixture.test"),
+            8192, 700, authorize, handoff=handoff,
+        ),))
+        try:
+            task = asyncio.create_task(models._request_with_budget({"model": "primary", "messages": []}))
+            await asyncio.wait_for(sent.wait(), 2)
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                await task
+            assert not active
+        finally:
+            models.inference_targets.reset(token)
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("action", ["keep", "cancel", "pending"])

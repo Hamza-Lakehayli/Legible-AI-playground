@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
@@ -46,8 +47,9 @@ class DispatchTarget:
     adapter: ChatAdapter
     max_input_tokens: int
     max_output_tokens: int
-    authorize: Callable[[int], Awaitable[tuple[str, Any]]]
+    authorize: Callable[[int], Awaitable[tuple[str | None, Any]]]
     override: bool = False
+    handoff: Callable[[Any], AbstractAsyncContextManager[str]] | None = None
 
 
 inference_targets: ContextVar[tuple[DispatchTarget, ...] | None] = ContextVar("inference_targets", default=None)
@@ -130,6 +132,16 @@ async def _bounded_reply(response):
     return data
 
 
+async def _open_model_response(stack, client, target, payload, key, reservation, timeout):
+    authority = target.handoff(reservation) if target.handoff else nullcontext(key)
+    async with authority as secret:
+        return await stack.enter_async_context(client.stream(
+            "POST", f"{target.adapter.endpoint}/chat/completions",
+            headers={"Authorization": f"Bearer {secret}", "Accept-Encoding": "identity"},
+            json=payload, timeout=timeout, follow_redirects=False,
+        ))
+
+
 async def _request_with_budget(body: ModelRequest, *, extension: float = 0) -> ModelResponse:
     settings = get_settings()
     targets = inference_targets.get()
@@ -201,15 +213,10 @@ async def _request_with_budget(body: ModelRequest, *, extension: float = 0) -> M
                             )
                             if target.adapter.provider != "legacy" and reservation is not None:
                                 attempt["attempt_id"] = str(getattr(reservation, "attempt_id", getattr(reservation, "id", "")))
-                            async with client.stream(
-                                "POST",
-                                f"{target.adapter.endpoint}/chat/completions",
-                                headers={"Authorization": f"Bearer {key}",
-                                         "Accept-Encoding": "identity"},
-                                json=payload,
-                                timeout=attempt_budget,
-                                follow_redirects=False,
-                            ) as response:
+                            async with AsyncExitStack() as stack:
+                                response = await _open_model_response(
+                                    stack, client, target, payload, key, reservation, attempt_budget,
+                                )
                                 response.raise_for_status()
                                 data = await _bounded_reply(response)
                     except httpx.HTTPStatusError as exc:
