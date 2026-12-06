@@ -150,3 +150,18 @@ Manual connection retries do not create runs. If a creation response is lost,
 the browser uses the read-only request lookup and never automatically repeats
 `POST /runs`. If lookup cannot confirm admission, check Dashboard → Runs before
 starting again.
+
+## Hosted guardrails and paid Python
+
+Apply `008_workspace_guardrails.sql` before starting this runtime revision.
+Admission pins a workspace policy. Supported emails and international phones
+are masked in prose by default; matching structured fields, card patterns
+and recognized secrets are blocked. Optional strict workspace settings
+apply to new runs. Local exports embed their pinned policy; historical
+snapshots and other historical data were not rewritten.
+
+Use the matching web release. `GET /runs/{id}/source` now requires a
+server-issued, run-specific source grant; existing run tokens cannot
+retrieve Python. The browser receives a source availability marker over SSE
+and requests bytes from the authenticated web route on demand. See the
+[rollout gates and detection limits](../docs/release/agent-guardrails.md).
