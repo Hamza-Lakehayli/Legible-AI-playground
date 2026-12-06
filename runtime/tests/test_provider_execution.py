@@ -16,11 +16,49 @@ from app.config import Settings
 from app.demos import governed_agent
 from app.hosted_budget import reserve_attempt
 from app.provider_connections import CredentialScope, decrypt_key, encrypt_key
+from app.provider_cooldowns import active_cooldown, cooldown_scope, record_cooldown, retry_deadline
 from app.providers import Route, adapter_for, approved_routes
 from tests.test_runs import _Pool, _async_value, _auth, _b64, _no_op, _token
 
 
 CANARY = "synthetic-user-provider-key-NOT-REAL"
+
+
+def test_cooldown_store_parses_retry_after_without_early_release():
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assert retry_deadline("120", now) == now + timedelta(minutes=2)
+    assert retry_deadline("Thu, 01 Jan 2026 00:02:00 GMT", now) == now + timedelta(minutes=2)
+    assert retry_deadline("0", now) == now + timedelta(seconds=1)
+    assert retry_deadline("bad", now) == now + timedelta(minutes=1)
+    assert retry_deadline("9" * 5000, now).year == 9999
+
+
+def test_cooldown_store_is_monotonic_and_isolated_on_real_database():
+    url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("A disposable legible_test database is required")
+    assert urlsplit(url).path == "/legible_test"
+
+    async def scenario():
+        pool = await asyncpg.create_pool(url, min_size=1, max_size=3)
+        connection = uuid4()
+        route = Route.model_validate(fixture_route(quota_scope=str(connection)))
+        hosted = cooldown_scope("hosted_free", route)
+        byok = cooldown_scope("byok", route, connection, 1)
+        try:
+            deadlines = await asyncio.gather(*(record_cooldown(pool, hosted, value) for value in ("60", "120")))
+            assert await active_cooldown(pool, hosted) == max(deadlines)
+            assert await active_cooldown(pool, byok) is None
+            await record_cooldown(pool, byok, None)
+            assert await active_cooldown(pool, cooldown_scope("byok", route, connection, 2)) is None
+            await pool.execute("UPDATE runtime.provider_cooldowns SET retry_at=clock_timestamp() WHERE scope=$1",
+                               hosted[-1])
+            assert await active_cooldown(pool, hosted) is None
+        finally:
+            await pool.execute("DELETE FROM runtime.provider_cooldowns WHERE scope=ANY($1::text[])", [hosted[-1], byok[-1]])
+            await pool.close()
+
+    asyncio.run(scenario())
 
 
 def fixture_route(provider="openai", model="fixture-chat", **overrides):
