@@ -7,6 +7,8 @@ from .model_requests import HostedBudgetError
 
 BUDGET_LOCK = 0x4C454749424C4511
 _TOKEN_SCALE = 1_000_000
+_MAX_RECORDED_TOKENS = 2**63 - 1
+_RECONCILIATION_MESSAGE = "Hosted billing is paused pending usage reconciliation."
 
 
 def _microusd(input_tokens, output_tokens, input_rate, output_rate):
@@ -39,23 +41,67 @@ class Reservation:
     async def settle(self, usage):
         if not isinstance(usage, dict):
             return
-        counts = usage.get("prompt_tokens"), usage.get("completion_tokens")
-        if not all(type(value) is int and value >= 0 for value in counts):
+        counts = tuple(
+            value if type(value) is int and value >= 0 else None
+            for value in (usage.get("prompt_tokens"), usage.get("completion_tokens"))
+        )
+        if counts == (None, None):
             return
-        if counts[0] > self.price.max_billable_input_tokens or counts[1] > self.price.max_billable_output_tokens:
-            # The rate assumptions were violated. Stop subsequent paid calls
-            # until the operator has reconciled the provider and ledger.
-            async with self.pool.acquire() as conn:
-                async with conn.transaction():
-                    await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", BUDGET_LOCK)
-                    await conn.execute("UPDATE runtime.admission_control SET accepting=false, billing_safe=false")
-            raise HostedBudgetError("Hosted billing is paused pending usage reconciliation.")
+        exceeded = tuple(count is not None and count > ceiling for count, ceiling in zip(
+            counts, (self.price.max_billable_input_tokens, self.price.max_billable_output_tokens),
+        ))
         async with self.pool.acquire() as conn:
-            await conn.execute(
-                """UPDATE runtime.hosted_model_attempts SET settled_microusd=$2, input_tokens=$3, output_tokens=$4
-                   WHERE id=$1 AND settled_microusd IS NULL""",
-                self.attempt_id, self.price.cost(*counts), *counts,
-            )
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", BUDGET_LOCK)
+                prior = await conn.fetchrow(
+                    "SELECT input_tokens, output_tokens FROM runtime.hosted_model_attempts WHERE id=$1 FOR UPDATE",
+                    self.attempt_id,
+                )
+                if prior is None:
+                    raise HostedBudgetError("Hosted model usage could not be recorded.")
+                anomaly = await conn.fetchrow(
+                    "SELECT input_exceeded, output_exceeded FROM runtime.hosted_budget_anomalies WHERE attempt_id=$1",
+                    self.attempt_id,
+                )
+                anomalous = any(exceeded) or anomaly is not None
+                if anomalous:
+                    observed = tuple(
+                        max((value for value in (count, prior[field]) if value is not None), default=None)
+                        for count, field in zip(counts, ("input_tokens", "output_tokens"))
+                    )
+                    if anomaly is not None:
+                        exceeded = (exceeded[0] or anomaly["input_exceeded"], exceeded[1] or anomaly["output_exceeded"])
+                    await self._record_anomaly(conn, observed, exceeded)
+                elif None not in counts:
+                    await conn.execute(
+                        """UPDATE runtime.hosted_model_attempts SET settled_microusd=$2, input_tokens=$3, output_tokens=$4
+                           WHERE id=$1 AND settled_microusd IS NULL""",
+                        self.attempt_id, self.price.cost(*counts), *counts,
+                    )
+        if anomalous:
+            raise HostedBudgetError(_RECONCILIATION_MESSAGE)
+
+    async def _record_anomaly(self, conn, counts, exceeded):
+        bounded = tuple(min(value, _MAX_RECORDED_TOKENS) if value is not None else None for value in counts)
+        overflow = tuple(value is not None and value > _MAX_RECORDED_TOKENS for value in counts)
+        await conn.execute(
+            """INSERT INTO runtime.hosted_budget_anomalies AS prior (
+                   attempt_id, input_ceiling, output_ceiling, input_rate_microusd_per_million,
+                   output_rate_microusd_per_million, observed_input_tokens, observed_output_tokens,
+                   input_exceeded, output_exceeded, input_overflow, output_overflow
+               ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+               ON CONFLICT (attempt_id) DO UPDATE SET
+                   observed_input_tokens=greatest(prior.observed_input_tokens,excluded.observed_input_tokens),
+                   observed_output_tokens=greatest(prior.observed_output_tokens,excluded.observed_output_tokens),
+                   input_exceeded=prior.input_exceeded OR excluded.input_exceeded,
+                   output_exceeded=prior.output_exceeded OR excluded.output_exceeded,
+                   input_overflow=prior.input_overflow OR excluded.input_overflow,
+                   output_overflow=prior.output_overflow OR excluded.output_overflow""",
+            self.attempt_id, self.price.max_billable_input_tokens, self.price.max_billable_output_tokens,
+            self.price.input_microusd_per_million, self.price.output_microusd_per_million,
+            *bounded, *exceeded, *overflow,
+        )
+        await conn.execute("UPDATE runtime.admission_control SET accepting=false, billing_safe=false")
 
 
 async def reserve_attempt(pool, settings, run_id, owner, model, requested_max_tokens):
@@ -78,7 +124,7 @@ async def reserve_attempt(pool, settings, run_id, owner, model, requested_max_to
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", BUDGET_LOCK)
             if await conn.fetchval("SELECT billing_safe FROM runtime.admission_control") is not True:
-                raise HostedBudgetError("Hosted billing is paused pending usage reconciliation.")
+                raise HostedBudgetError(_RECONCILIATION_MESSAGE)
             scope = await conn.fetchrow(
                 """SELECT workspace_id, date_trunc('month', clock_timestamp() AT TIME ZONE 'UTC')::date AS month
                    FROM runtime.runs WHERE id=$1 AND worker_id=$2 AND lease_until > clock_timestamp()
@@ -86,18 +132,23 @@ async def reserve_attempt(pool, settings, run_id, owner, model, requested_max_to
             )
             if scope is None:
                 raise HostedBudgetError("The run no longer owns permission to call the model.")
-            run_total = await conn.fetchval(
-                """SELECT coalesce(sum(coalesce(settled_microusd, reserved_microusd)),0)
-                   FROM runtime.hosted_model_attempts WHERE run_id=$1""", run_id,
-            )
-            month_totals = await conn.fetchrow(
-                """SELECT coalesce(sum(cost) FILTER (WHERE workspace_id=$2),0) AS workspace,
-                          coalesce(sum(cost),0) AS global
-                   FROM (SELECT workspace_id, coalesce(settled_microusd,reserved_microusd) AS cost
-                         FROM runtime.hosted_model_attempts WHERE month=$1) attempts""", scope["month"], scope["workspace_id"],
+            totals = await conn.fetchrow(
+                """WITH applicable AS (
+                       SELECT attempt.run_id, attempt.workspace_id, attempt.month,
+                              CASE WHEN anomaly.attempt_id IS NOT NULL THEN attempt.reserved_microusd
+                                   ELSE coalesce(attempt.settled_microusd,attempt.reserved_microusd) END AS cost
+                       FROM runtime.hosted_model_attempts AS attempt
+                       LEFT JOIN runtime.hosted_budget_anomalies AS anomaly ON anomaly.attempt_id=attempt.id
+                       WHERE attempt.month=$1 OR attempt.run_id=$3
+                   )
+                   SELECT coalesce(sum(cost) FILTER (WHERE run_id=$3),0) AS run,
+                          coalesce(sum(cost) FILTER (WHERE month=$1 AND workspace_id=$2),0) AS workspace,
+                          coalesce(sum(cost) FILTER (WHERE month=$1),0) AS global
+                   FROM applicable""",
+                scope["month"], scope["workspace_id"], run_id,
             )
             if any(total + reserve > limit for total, limit in zip(
-                (run_total, month_totals["workspace"], month_totals["global"]), limits,
+                (totals["run"], totals["workspace"], totals["global"]), limits,
             )):
                 raise HostedBudgetError("Hosted model budget reached. Try a smaller run or contact support.")
             await conn.execute(
