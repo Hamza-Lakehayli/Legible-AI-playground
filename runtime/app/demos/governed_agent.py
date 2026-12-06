@@ -257,36 +257,32 @@ async def _pending_approval(
         await set_status(run_id, "waiting")
         await emit(run_id, "approval.required", payload)
 
+    async def recorded_decision(approval):
+        decision = approval["status"]
+        arguments = approval["arguments"]
+        if isinstance(arguments, str):
+            arguments = json.loads(arguments)
+        actor = approval["decided_by"]
+        await emit(run_id, "approval.resolved", _attributed({
+            "approval_id": approval_id, "decision": decision,
+            "arguments": arguments if decision == "edited" else None,
+            "decided_by": str(actor) if actor is not None else None,
+        }, node))
+        return decision, arguments
+
     deadline = time.monotonic() + expires_in
     while time.monotonic() < deadline:
         async with pool.acquire() as conn:
             approval = await conn.fetchrow(
-                """SELECT status, arguments FROM runtime.approvals
+                """SELECT status, arguments, decided_by FROM runtime.approvals
                    WHERE id = $1 AND workspace_id = $2::uuid""",
                 approval_id,
                 workspace_id,
             )
         if approval is None:
             raise RuntimeError("Approval record disappeared")
-        decision = approval["status"]
-        if decision != "pending":
-            decision_arguments = approval["arguments"]
-            if isinstance(decision_arguments, str):
-                decision_arguments = json.loads(decision_arguments)
-            await emit(
-                run_id,
-                "approval.resolved",
-                _attributed(
-                    {
-                        "approval_id": approval_id,
-                        "decision": decision,
-                        "arguments": decision_arguments if decision == "edited" else None,
-                        "decided_by": user_id,
-                    },
-                    node,
-                ),
-            )
-            return decision, decision_arguments
+        if approval["status"] != "pending":
+            return await recorded_decision(approval)
         await asyncio.sleep(0.5)
 
     if writes:
@@ -305,7 +301,7 @@ async def _pending_approval(
             run_id,
             "approval.resolved",
             _attributed(
-                {"approval_id": approval_id, "decision": "expired"},
+                {"approval_id": approval_id, "decision": "expired", "decided_by": None},
                 node,
             ),
         )
@@ -313,15 +309,12 @@ async def _pending_approval(
 
     async with pool.acquire() as conn:
         approval = await conn.fetchrow(
-            "SELECT status, arguments FROM runtime.approvals WHERE id = $1",
+            "SELECT status, arguments, decided_by FROM runtime.approvals WHERE id = $1",
             approval_id,
         )
     if approval is None:
         raise RuntimeError("Approval record disappeared")
-    decision_arguments = approval["arguments"]
-    if isinstance(decision_arguments, str):
-        decision_arguments = json.loads(decision_arguments)
-    return approval["status"], decision_arguments
+    return await recorded_decision(approval)
 
 
 async def _invoke_tool(

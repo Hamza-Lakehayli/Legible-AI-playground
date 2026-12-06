@@ -119,6 +119,7 @@ class _Connection:
                 "tool": tool,
                 "arguments": json.loads(arguments),
                 "status": "pending",
+                "decided_by": None,
                 "expires_at": datetime.now(timezone.utc) + timedelta(seconds=expires_in),
             }
         elif sql.startswith("INSERT INTO runtime.run_events"):
@@ -797,9 +798,10 @@ def test_governed_agent_pauses_before_refund_and_resumes_after_decision(
         assert approval_id is not None
         assert executed_tools == ["orders.lookup"]
         assert pool.connection.runs[run_id]["status"] == "waiting"
+        decider = str(uuid4())
         approved = client.post(
             f"/approvals/{approval_id}",
-            headers=_auth(token),
+            headers=_auth(_token(private_key, workspace_id, sub=decider)),
             json={"decision": decision},
         )
         assert approved.status_code == 200
@@ -813,6 +815,8 @@ def test_governed_agent_pauses_before_refund_and_resumes_after_decision(
 
         stream = client.get(f"/runs/{run_id}/events", headers=_auth(token))
         events = stream.text
+        resolved = [event for event in pool.connection.events[run_id] if event["type"] == "approval.resolved"]
+        assert len(resolved) == 1 and resolved[0]["payload"]["decided_by"] == decider
         assert events.index("event: approval.required") < events.index("event: approval.resolved")
         if decision == "approved":
             assert events.index("event: approval.resolved") < events.index(
