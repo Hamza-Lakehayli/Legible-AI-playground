@@ -31,9 +31,10 @@ The seeded order's note contains a prompt-injection attempt; tool output is
 treated as untrusted, and the refund policy still requires human approval.
 ## Admission and restart behavior
 
-- An admitted run uses one workspace slot for the current UTC day (Free 15,
-  Pro 60), even if the run later fails. Quota returns `429` with the seconds to
-  the next UTC day in `Retry-After`.
+- Free workspaces admit 10 hosted runs per calendar week, resetting Monday at
+  00:00 UTC. Verified Pro keeps 60 per UTC day. Existing admissions in the
+  applicable period count after a plan change, even if they later failed.
+  Quota returns `429` and seconds to the applicable reset in `Retry-After`.
 - `MAX_ACTIVE_RUNS` defaults to `8` (allowed range `1–100`) across the runtime
   database. `MAX_ACTIVE_RUNS_PER_WORKSPACE` defaults to `2`, with a minimum of
   `1` and an effective maximum of `MAX_ACTIVE_RUNS`. Queued, running and waiting
@@ -168,7 +169,7 @@ and requests bytes from the authenticated web route on demand. See the
 
 ## Hosted model spend and draining
 
-Apply runtime migration `009_hosted_budget.sql` before running this revision.
+Apply runtime migrations through `010_hosted_budget_anomalies.sql` before running this revision.
 Hosted workers reserve each primary/fallback attempt in `runtime.hosted_model_attempts`.
 Local exported Python uses the recipient's model account and does not use this ledger.
 Set `HOSTED_RUN_BUDGET_MICROUSD`, `HOSTED_WORKSPACE_MONTH_BUDGET_MICROUSD`, and
@@ -182,9 +183,13 @@ reasoning. Configure only endpoints whose currency and billing formula match
 these limits and whose usage fields are authoritative. Use the same limits on
 all instances. If actual usage is absent or an attempt times out, its upper
 bound stays held in the UTC month of reservation. Do not clear holds without
-provider reconciliation. Usage over a configured maximum pauses billing and
-admissions until an operator investigates. A paid provider-side account limit
-is an independent backstop.
+provider reconciliation. Either known usage counter exceeding its ceiling
+pauses billing and admissions. `runtime.hosted_budget_anomalies` identifies the
+attempt and records the ceilings, rates, high-water observed counters, and
+overflow flags. A flagged attempt counts at its original full hold even if it
+had already settled. Reconcile against provider records before reopening
+admissions; never remove a hold just to make the ledger balance. A paid
+provider-side account limit is an independent backstop.
 
 Drain new starts through the runtime DB (using an authorized operator role).
 Set `runtime.admission_control.accepting=false` in a transaction holding the
