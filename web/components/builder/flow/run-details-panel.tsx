@@ -17,6 +17,7 @@ import { RunTrace, eventDetail } from "@/components/console/run-trace";
 import type { RunEvent } from "@/components/console/use-run-session";
 import type { RunStateKind } from "@/components/console/run-state";
 import { evaluateRefundRun } from "./run-evaluation";
+import { guardrailLabel } from "@/lib/guardrail-labels";
 import {
   getCompletedRunOutput,
   getCompletedRunUsage,
@@ -288,6 +289,8 @@ export function RunDetailsPanel({
   const steps = groupWorkflowSteps(events);
   const output = getCompletedRunOutput(events);
   const usage = getCompletedRunUsage(events);
+  const guardrailVersion = events.find((event) => event.type === "run.started")?.payload.guardrail_version;
+  const guardrailFindings = events.filter((event) => event.type === "guardrail.applied");
   const failure = getLatestRunFailure(events);
   const failureIsInStep =
     failure !== null &&
@@ -373,6 +376,27 @@ export function RunDetailsPanel({
           {runError}
         </p>
       ) : null}
+      {typeof guardrailVersion === "number" && (
+        <details className="mx-4 my-2 rounded-control border border-line px-3 py-2 text-xs">
+          <summary className="cursor-pointer font-medium">Guardrails v{guardrailVersion}</summary>
+          {guardrailFindings.length ? (
+            <ul className="mt-2 max-h-36 space-y-1 overflow-y-auto">
+              {guardrailFindings.map(({ seq, payload }) => {
+                const label = guardrailLabel(payload.category, payload.action);
+                const stages: Record<string, string> = {
+                  admission: "Run input", model_input: "Before model call", model_output: "Model reply",
+                  tool_arguments: "Tool arguments", tool_output: "Tool result", tool_policy: "Tool policy",
+                  approval: "Approval", approval_edit: "Approval edit",
+                };
+                const stage = typeof payload.stage === "string" && Object.hasOwn(stages, payload.stage) ? stages[payload.stage] : null;
+                return label && stage && typeof payload.count === "number" && (
+                  <li key={seq}>{stage}: {label} ({payload.count})</li>
+                );
+              })}
+            </ul>
+          ) : <p className="mt-2 text-muted">No decisions recorded for supported patterns so far.</p>}
+        </details>
+      )}
 
       <div
         role="tablist"
