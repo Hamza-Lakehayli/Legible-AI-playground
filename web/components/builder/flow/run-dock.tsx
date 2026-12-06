@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, ButtonLink } from "@/components/ui/button";
 import { ApprovalCard } from "@/components/console/approval-card";
 import { RunState } from "@/components/console/run-state";
 import type { useRunSession } from "@/components/console/use-run-session";
@@ -153,6 +153,14 @@ export function RunDock({
               </Button>
             ) : null}
           </div>
+
+          {error && session.signInRequired ? (
+            <div className="px-4 pb-2">
+              <ButtonLink href="/login?intent=playground" size="sm" className="min-h-11">
+                Sign in to run your workflow
+              </ButtonLink>
+            </div>
+          ) : null}
 
           {session.canDismissSavedRun ? (
             <div className="px-4 pb-2">

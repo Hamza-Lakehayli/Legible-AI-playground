@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { Suspense } from "react";
 import { RegisterForm } from "@/components/auth/register-form";
 import { Container, Section } from "@/components/ui/layout";
 import { FREE_RUNS_PER_DAY } from "@/lib/entitlements";
@@ -9,7 +10,7 @@ export const metadata: Metadata = {
   robots: { index: false },
 };
 
-export default function RegisterPage() {
+export default function RegisterPage({ searchParams }: PageProps<"/register">) {
   return (
     <Section className="py-20 md:py-28">
       <Container className="max-w-sm">
@@ -21,9 +22,15 @@ export default function RegisterPage() {
           No payment details needed.
         </p>
         <div className="mt-8 rounded-panel border border-line bg-surface p-6">
-          <RegisterForm />
+          <Suspense fallback={<p role="status">Loading the registration form…</p>}>
+            <RegisterForIntent searchParams={searchParams} />
+          </Suspense>
         </div>
       </Container>
     </Section>
   );
+}
+
+async function RegisterForIntent({ searchParams }: Pick<PageProps<"/register">, "searchParams">) {
+  return <RegisterForm fromPlayground={(await searchParams).intent === "playground"} />;
 }

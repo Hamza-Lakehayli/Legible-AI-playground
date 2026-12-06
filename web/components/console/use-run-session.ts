@@ -69,6 +69,7 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
   const [busy, setBusy] = useState(false);
   const [creationPending, setCreationPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [signInRequired, setSignInRequired] = useState(false);
   const [unavailableRun, setUnavailableRun] = useState<string | null>(null);
   const [unavailableCreation, setUnavailableCreation] = useState<string | null>(null);
   const [client] = useState(() => createRunClient());
@@ -274,6 +275,7 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
     setEditedArguments("");
     setEvents([]);
     setError(null);
+    setSignInRequired(false);
     setBusy(false);
   }, [runId, unavailableCreation, unavailableRun]);
 
@@ -308,6 +310,7 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
     setBusy(true);
     setCreationPending(true);
     setError(null);
+    setSignInRequired(false);
     setEvents([]);
     setApproval(null);
     setEditedArguments("");
@@ -336,6 +339,7 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
         return;
       }
       if (requestId) clearPendingCreation(requestId);
+      setSignInRequired(reason instanceof RuntimeTokenError && reason.status === 401 && requestId === undefined);
       setError(reason instanceof Error ? reason.message : "Could not start the run.");
       setRunState("failed");
     } finally {
@@ -382,7 +386,7 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
   }, [approval, client, editedArguments]);
 
   return {
-    events, runId, runState, approval, editedArguments, setEditedArguments, busy, error, connection,
+    events, runId, runState, approval, editedArguments, setEditedArguments, busy, error, signInRequired, connection,
     retryConnection, runActive, creationPending, start, decideApproval, modelWait, decideModelWait,
     canDismissSavedRun: unavailableRun !== null || unavailableCreation !== null, dismissSavedRun,
   };

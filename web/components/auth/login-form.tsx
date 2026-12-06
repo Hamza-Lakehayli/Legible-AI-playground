@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Eye, EyeOff } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -11,8 +11,9 @@ import { Input } from "@/components/ui/input";
  * Narrow, quiet auth form (brief §9): visible labels, error near the
  * form, loading state, accessible password visibility toggle.
  */
-export function LoginForm() {
+export function LoginForm({ fromPlayground }: { fromPlayground: boolean }) {
   const router = useRouter();
+  const formId = useId();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -37,7 +38,7 @@ export function LoginForm() {
         setPending(false);
         return;
       }
-      router.push("/dashboard");
+      router.push(fromPlayground ? "/playground" : "/dashboard");
       router.refresh();
     } catch {
       setError("Something went wrong. Try again.");
@@ -54,11 +55,11 @@ export function LoginForm() {
       ) : null}
 
       <div>
-        <label htmlFor="email" className="text-sm font-medium text-ink">
+        <label htmlFor={`${formId}-email`} className="text-sm font-medium text-ink">
           Email
         </label>
         <Input
-          id="email"
+          id={`${formId}-email`}
           name="email"
           type="email"
           required
@@ -70,12 +71,12 @@ export function LoginForm() {
       </div>
 
       <div>
-        <label htmlFor="password" className="text-sm font-medium text-ink">
+        <label htmlFor={`${formId}-password`} className="text-sm font-medium text-ink">
           Password
         </label>
         <div className="relative mt-1.5">
           <Input
-            id="password"
+            id={`${formId}-password`}
             name="password"
             type={showPassword ? "text" : "password"}
             required
@@ -101,7 +102,7 @@ export function LoginForm() {
 
       <p className="text-sm text-muted">
         No account yet?{" "}
-        <Link href="/register" className="font-medium text-accent-ink underline-offset-4 hover:underline">
+        <Link href={fromPlayground ? "/register?intent=playground" : "/register"} className="font-medium text-accent-ink underline-offset-4 hover:underline">
           Create one
         </Link>
       </p>
