@@ -160,7 +160,8 @@ async function verifyProductionJourney(current) {
       response.request().method() === "GET" && new URL(response.url()).pathname.endsWith("/source"));
     await reveal.click();
     const denial = await denied;
-    check(denial.status() === 403 && (await denial.json()).code === "paid_feature_required", "Free source was not denied");
+    check(denial.status() === 403, "Free source was not denied");
+    await page.getByRole("status").filter({ hasText: "Recorded Python is a Pro feature." }).waitFor();
     await page.getByRole("link", { name: "View plans" }).waitFor();
     check(await page.getByRole("button", { name: "Copy Python" }).count() === 0, "Free run exposed copy");
     await page.reload();

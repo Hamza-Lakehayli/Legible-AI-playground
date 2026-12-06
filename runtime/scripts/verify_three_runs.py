@@ -34,10 +34,13 @@ def encoded(raw):
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def issue_fixture_token(key, workspace):
+def issue_fixture_token(key, workspace, *, purpose="run"):
+    now = int(time.time())
     body = json.dumps({
         "sub": str(uuid4()), "ws": workspace, "demo": "governed-agent",
-        "exp": time.time() + 300, "jti": str(uuid4()), "limits": {"runs_per_day": 15},
+        "iat": now, "exp": now + (300 if purpose == "run" else 30),
+        "aud": "legible-runtime", "purpose": purpose,
+        "jti": str(uuid4()), "limits": {"runs_per_day": 15},
     }).encode()
     return f"{encoded(body)}.{encoded(key.sign(body))}"
 
@@ -155,6 +158,7 @@ async def observe(client, run_id, token, started, opened, other_runs=None):
     first = None
     approval_time = None
     model_window = {}
+    revision = None
     for attempt in range(2):
         approval_id = None
         async with aclosing(events(client, run_id, token, cursor, opened)) as stream:
@@ -166,12 +170,14 @@ async def observe(client, run_id, token, started, opened, other_runs=None):
                             f"Unexpected tool effect count for {run_id}: {seen}")
                     require(set(model_window) == {"entered", "completed"}, "Missing model step timing")
                     return {"run": run_id, "first_event_s": first, "completed_s": time.monotonic() - started,
-                            "approval_s": approval_time, "model_step_ts": model_window}
+                            "approval_s": approval_time, "model_step_ts": model_window, "policy_revision": revision}
                 require(event.get("run_id") == run_id and event.get("seq") == cursor + 1,
                         f"Duplicate or missing event after {cursor} for {run_id}")
                 cursor = event["seq"]
                 kind = event["type"]
                 seen.append(kind)
+                if kind == "run.started":
+                    revision = event["payload"].get("guardrail_revision")
                 if first is None:
                     first = time.monotonic() - started
                 if kind in TERMINAL and kind != "run.completed":
@@ -256,13 +262,22 @@ async def verify(url, fixture=None, key=None):
             for number in range(10 if fixture else 1):
                 if fixture:
                     count = 4 if topology == "split" else 1
-                    tokens = [issue_fixture_token(key, str(uuid4())) for _ in range(count)] * (4 // count)
+                    workspaces = [str(uuid4()) for _ in range(count)]
+                    if number % 2:
+                        for workspace in workspaces:
+                            response = await client.put("/workspace-guardrails", headers=headers(
+                                issue_fixture_token(key, workspace, purpose="policy:write"),
+                            ), json={"pii_mode": "block", "require_refund_approval": True, "revision": 0})
+                            require(response.status_code == 200, "Could not initialize strict fixture workspace")
+                    tokens = [issue_fixture_token(key, workspace) for workspace in workspaces] * (4 // count)
                 else:
                     tokens = json.loads(os.environ[f"LEGIBLE_SMOKE_{topology.upper()}_TOKENS"])
                     require(isinstance(tokens, list) and len(tokens) == 3
                             and all(isinstance(token, str) for token in tokens), "Expected three staging tokens")
                 async with asyncio.timeout(25 if fixture else 330):
                     output = await batch(client, tokens, fixture)
+                if fixture:
+                    require(all(run["policy_revision"] == number % 2 for run in output), "Wrong pinned fixture policy")
                 results.extend(output)
                 print(json.dumps({"topology": topology, "batch": number + 1, "runs": output}), flush=True)
             if fixture:

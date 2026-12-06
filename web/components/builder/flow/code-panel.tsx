@@ -22,7 +22,19 @@ export function CodePanel({ runId, starting }: {
   const [pending, setPending] = useState(false);
   const [locked, setLocked] = useState(false);
   const request = useRef<AbortController | null>(null);
-  useEffect(() => () => request.current?.abort(), []);
+  useEffect(() => {
+    function clearOnLeave() {
+      request.current?.abort();
+      setPython(undefined);
+      setFeedback("");
+      setPending(false);
+    }
+    window.addEventListener("pagehide", clearOnLeave);
+    return () => {
+      window.removeEventListener("pagehide", clearOnLeave);
+      request.current?.abort();
+    };
+  }, []);
 
   async function reveal(copy: boolean) {
     if (!id || pending) return;
