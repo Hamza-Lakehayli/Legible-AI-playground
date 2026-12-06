@@ -14,7 +14,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
 from .guardrails import GuardrailBlocked, current_guardrails
-from .model_requests import HostedBudgetError, ModelRequestCancelled, ProviderUnavailable
+from .model_requests import HostedBudgetError, ModelRequestCancelled, ProviderRateLimited, ProviderUnavailable
 
 from .demos.governed_agent import (
     _TOOLS,
@@ -556,6 +556,8 @@ async def execute_workflow(
     except HostedBudgetError as exc:
         await _finish(run_id, "failed", {"code": "hosted_budget", "message": str(exc)},
                       emit, set_status, finish)
+    except ProviderRateLimited as exc:
+        await _finish(run_id, "failed", exc.public(), emit, set_status, finish)
     except ProviderUnavailable as exc:
         await _finish(run_id, "failed", {"code": "provider_unavailable", "message": str(exc)},
                       emit, set_status, finish)

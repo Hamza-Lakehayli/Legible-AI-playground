@@ -426,6 +426,8 @@ def _failure_payload(exc: Exception) -> dict:
         return {"code": "guardrail_blocked", "message": str(exc)}
     if isinstance(exc, HostedBudgetError):
         return {"code": "hosted_budget", "message": str(exc)}
+    if isinstance(exc, ProviderRateLimited):
+        return exc.public()
     if isinstance(exc, ProviderUnavailable):
         return {"code": "provider_unavailable", "message": str(exc)}
     if isinstance(exc, ModelRequestError):

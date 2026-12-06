@@ -127,12 +127,15 @@ def test_rate_limit_holds_dispatch_and_isolates_the_other_account(monkeypatch):
         monkeypatch.setattr(provider_routing, "get_settings", lambda: settings)
         monkeypatch.setattr(runs, "get_settings", lambda: settings)
         monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
+        monkeypatch.setattr(governed_agent, "get_pool", lambda: _async_value(pool))
+        schedule_worker = runs._schedule_worker
         monkeypatch.setattr(runs, "_schedule_worker", lambda *args: None)
         requests = []
+        rate_limit_again = False
 
         async def provider(request):
             requests.append(json.loads(request.content)["model"])
-            if requests == ["primary"]:
+            if requests == ["primary"] or rate_limit_again:
                 return httpx.Response(429, headers={"Retry-After": "120"}, text="synthetic untrusted body")
             return httpx.Response(200, json={"model": requests[-1], "choices": [{"message": {"content": "Fixture"}}],
                                              "usage": {"prompt_tokens": 5, "completion_tokens": 0}})
@@ -191,14 +194,30 @@ def test_rate_limit_holds_dispatch_and_isolates_the_other_account(monkeypatch):
                                first_scope)
             await complete()
             assert requests == ["primary", "secondary", "primary"]
+            await pool.execute("UPDATE runtime.runs SET status='completed' WHERE id=$1", run_id)
+            rate_limit_again = True
+            monkeypatch.setattr(runs, "_schedule_worker", schedule_worker)
+            graph = {
+                "nodes": [{"id": "s", "type": "start"}, {"id": "m", "type": "llm", "config": {"prompt": "{{input}}"}},
+                          {"id": "e", "type": "end"}],
+                "edges": [{"id": "a", "source": "s", "target": "m"}, {"id": "b", "source": "m", "target": "e"}],
+            }
+            async with client(transport=httpx.ASGITransport(app=main.app), base_url="http://runtime") as api:
+                started = await api.post("/runs", headers=auth, json={
+                    **mode_body, "request_id": str(uuid4()), "kind": "workflow", "graph": graph,
+                })
+                assert started.status_code == 201, started.text
+                trace = await api.get(f"/runs/{started.json()['run_id']}/events", headers=auth)
+                assert "provider_rate_limited" in trace.text and "retry_at" in trace.text
+                assert "synthetic untrusted body" not in trace.text and CANARY not in trace.text
         finally:
             await pool.execute("DELETE FROM runtime.provider_cooldowns WHERE scope=ANY($1::text[])",
                                [first_scope, other_scope])
             await pool.execute(
                 """DELETE FROM runtime.provider_quota_reservations WHERE attempt_id IN
-                   (SELECT id FROM runtime.hosted_model_attempts WHERE run_id=$1)""", run_id,
+                   (SELECT id FROM runtime.hosted_model_attempts WHERE workspace_id=$1)""", workspace,
             )
-            await pool.execute("DELETE FROM runtime.hosted_model_attempts WHERE run_id=$1", run_id)
+            await pool.execute("DELETE FROM runtime.hosted_model_attempts WHERE workspace_id=$1", workspace)
             await pool.execute("DELETE FROM runtime.runs WHERE workspace_id=$1", workspace)
             await pool.execute("DELETE FROM runtime.usage_daily WHERE workspace_id=$1", workspace)
             await pool.close()
