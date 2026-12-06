@@ -63,7 +63,7 @@ def decrypt_key(settings, scope, row):
 async def active_connection(conn, ws, actor, connection, provider=None, generation=None):
     row = await conn.fetchrow(
         """SELECT * FROM runtime.provider_connections
-           WHERE id=$1 AND workspace_id=$2::uuid AND owner_id=$3::uuid AND state='active'""",
+           WHERE id=$1 AND workspace_id=$2::uuid AND owner_id=$3::uuid AND state='active' FOR SHARE""",
         connection, ws, actor,
     )
     if row is None or (provider and provider != row["provider_id"]) or (

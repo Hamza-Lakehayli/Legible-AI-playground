@@ -103,6 +103,10 @@ function eventPayloadDetails(event: RunEvent): {
   label: string;
   value: unknown;
 } | null {
+  if (event.type === "model.completed" && typeof event.payload.provider === "string" &&
+      Array.isArray(event.payload.attempts)) {
+    return { label: "Model attempts", value: event.payload.attempts };
+  }
   if (event.type === "tool.requested" && event.payload.arguments !== undefined) {
     return { label: "Arguments", value: event.payload.arguments };
   }
@@ -291,6 +295,9 @@ export function RunDetailsPanel({
   const usage = getCompletedRunUsage(events);
   const guardrailVersion = events.find((event) => event.type === "run.started")?.payload.guardrail_version;
   const guardrailFindings = events.filter((event) => event.type === "guardrail.applied");
+  const runStart = events.find((event) => event.type === "run.started")?.payload;
+  const inferenceMode = runStart?.funding_mode;
+  const latestModel = events.findLast((event) => event.type === "model.completed")?.payload;
   const failure = getLatestRunFailure(events);
   const failureIsInStep =
     failure !== null &&
@@ -376,6 +383,13 @@ export function RunDetailsPanel({
           {runError}
         </p>
       ) : null}
+      {(inferenceMode === "byok" || inferenceMode === "hosted_free") && (
+        <p className="px-4 py-2 text-xs text-muted">
+          {inferenceMode === "byok" ? "Funding: Your provider account" : "Funding: Legible Free"}
+          {typeof latestModel?.provider === "string" && typeof latestModel.model === "string"
+            ? ` · Served by ${latestModel.provider} · ${latestModel.model}` : ""}
+        </p>
+      )}
       {typeof guardrailVersion === "number" && (
         <details className="mx-4 my-2 rounded-control border border-line px-3 py-2 text-xs">
           <summary className="cursor-pointer font-medium">Guardrails v{guardrailVersion}</summary>

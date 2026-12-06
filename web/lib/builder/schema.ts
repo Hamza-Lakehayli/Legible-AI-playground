@@ -79,6 +79,7 @@ export const nodeConfigSchema = z
     agent: agentCardSchema.optional(),
     input: z.string().max(4000).optional(),
     prompt: z.string().max(4000).optional(),
+    model: z.string().max(120).nullable().optional(),
     tool: z.enum(TOOL_IDS).optional(),
     arguments: z.record(z.string(), z.unknown()).optional(),
     approval: z.enum(["ask", "auto"]).optional(),

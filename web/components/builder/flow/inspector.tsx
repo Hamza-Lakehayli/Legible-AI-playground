@@ -16,6 +16,8 @@ import {
   type WorkflowNode,
 } from "@/lib/builder/schema";
 import { AgentFields } from "./agent-fields";
+import { NodeModelPicker } from "./funding-picker";
+import type { ProviderRoute } from "@/lib/providers";
 
 const fieldClass =
   "w-full rounded-control border border-line bg-surface px-2.5 py-2 text-sm text-ink focus:border-accent focus:outline-2 focus:-outline-offset-2 focus:outline-accent";
@@ -110,6 +112,7 @@ export function NodeInspector({
   onDelete,
   issues,
   onDuplicate,
+  modelRoutes = [],
 }: {
   node: WorkflowNode | null;
   edge: WorkflowEdge | null;
@@ -121,6 +124,7 @@ export function NodeInspector({
   onDelete: () => void;
   issues: string[];
   onDuplicate: () => void;
+  modelRoutes?: ProviderRoute[];
 }) {
   if (!node && !edge) return null;
   const headerLabel = node ? NODE_LABELS[node.type] : "Edge";
@@ -199,6 +203,7 @@ export function NodeInspector({
                 <AgentFields
                   agent={node.config.agent}
                   onChange={onNodeAgent}
+                  modelRoutes={modelRoutes}
                 />
               ) : (
                 <p className="text-[11px]/5 text-muted">
@@ -223,6 +228,9 @@ export function NodeInspector({
             ) : null}
 
             {node.type === "llm" ? (
+              <>
+              <NodeModelPicker routes={modelRoutes} model={node.config.model}
+                onChange={(model) => onNodeConfig({ model })} />
               <Field
                 label="Prompt"
                 hint="Use {{input}} for the run input and {{last}} for the previous output."
@@ -234,6 +242,7 @@ export function NodeInspector({
                   className={monoFieldClass}
                 />
               </Field>
+              </>
             ) : null}
 
             {node.type === "tool" ? (

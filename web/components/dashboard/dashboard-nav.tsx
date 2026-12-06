@@ -10,6 +10,7 @@ const items = [
   { href: "/dashboard/runs", label: "Runs", icon: ScrollText },
   { href: "/dashboard/approvals", label: "Approvals", icon: ShieldCheck },
   { href: "/dashboard/guardrails", label: "Guardrails", icon: ShieldCheck },
+  { href: "/dashboard/providers", label: "AI providers", icon: ShieldCheck },
   { href: "/dashboard/billing", label: "Billing", icon: CreditCard },
 ];
 

@@ -13,6 +13,9 @@ export async function responseError(response: Response): Promise<string> {
         ? "Weekly workspace run limit reached. Resets Monday at 00:00 UTC."
         : "Daily workspace run limit reached. Resets at 00:00 UTC.";
     }
+    if (response.status === 429 && body?.detail?.code === "byok_platform_quota_exhausted") {
+      return "Daily BYOK fair-use limit reached. Resets at 00:00 UTC. Your provider account was not charged for this start.";
+    }
     if (body?.detail?.code === "guardrail_blocked") return guardrailBlockedMessage(body.detail.category);
     const message = body?.error ?? body?.detail?.message ?? body?.detail;
     if (typeof message === "string") return message;

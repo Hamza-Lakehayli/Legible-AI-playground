@@ -90,8 +90,8 @@ export function CodePanel({ runId, starting }: {
         <summary className="cursor-pointer py-3 text-sm font-medium">Run locally</summary>
         <p className="text-sm text-muted">
           Save the copied code as <code>workflow.py</code> and use Python 3.13.
-          Set your own <code>NVIDIA_API_KEY</code> for model calls. Set
-          <code> NVIDIA_BASE_URL</code> only if you use a different compatible endpoint.
+          Set the provider API key named at the top of the snapshot. Older snapshots use
+          <code> NVIDIA_API_KEY</code>. Local execution uses your own provider account.
           The launcher prompts for input and approvals. The tools are mocks.
         </p>
         <p className="pt-3 text-xs font-medium">Windows PowerShell</p>

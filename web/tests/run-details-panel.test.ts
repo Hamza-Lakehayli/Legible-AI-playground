@@ -23,7 +23,7 @@ describe("RunDetailsPanel", () => {
       busy: false,
       error: null,
       nodeIds: new Set<string>(),
-      onShowNode: vi.fn(),
+    onShowNode: vi.fn(),
     }));
 
     expect(markup).toContain("No result recorded");
@@ -131,8 +131,12 @@ describe("RunDetailsPanel", () => {
         runInput: "Review the order.",
         onRunInput: vi.fn(),
         issues: [],
-        graph: TEMPLATE_WORKFLOW,
-        onShowNode: vi.fn(),
+         graph: TEMPLATE_WORKFLOW,
+         onShowNode: vi.fn(),
+         onFunding: vi.fn(),
+         onModelOptions: vi.fn(),
+         fundingIncomplete: false,
+         modelTools: true,
       }),
     );
 

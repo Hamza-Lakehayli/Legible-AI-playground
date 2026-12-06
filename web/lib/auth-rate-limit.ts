@@ -10,6 +10,7 @@ const budgets = {
   registration: { identity: 5, global: 100 },
   mint: { identity: 30, global: 600 },
   source: { identity: 60, global: 1200 },
+  provider: { identity: 12, global: 240 },
 } as const;
 
 type Operation = keyof typeof budgets;
@@ -25,7 +26,7 @@ export async function reserveAuthAttempt(operation: Operation, identity: string)
   if (!identity || identity.length > 200 || !env.AUTH_SECRET) return { kind: "unavailable" };
   const normalized = identity.trim().toLowerCase();
   if (!normalized) return { kind: "unavailable" };
-  const byUser = operation === "mint" || operation === "source";
+  const byUser = operation === "mint" || operation === "source" || operation === "provider";
   if (byUser && !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(normalized)) {
     return { kind: "unavailable" };
   }

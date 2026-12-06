@@ -14,6 +14,7 @@ const schema = z.object({
   AUTH_SECRET: z.string().optional(),
   NEXT_PUBLIC_SITE_URL: z.string().optional(),
   NEXT_PUBLIC_RUNTIME_URL: z.url().optional(),
+  RUNTIME_INTERNAL_URL: z.url().optional(),
   RUNTIME_TOKEN_PRIVATE_KEY: z.string().optional(),
 });
 

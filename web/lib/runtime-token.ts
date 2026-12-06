@@ -14,9 +14,10 @@ export function issueRuntimeGrant(claims: { sub: string; ws: string } & Record<s
   return { token: `${bytes.toString("base64url")}.${sign(null, bytes, key).toString("base64url")}`, expiresAt };
 }
 
-export function internalRuntimeUrl(path: string) {
-  if (!env.NEXT_PUBLIC_RUNTIME_URL) throw new Error("Runtime URL is not configured.");
-  const base = new URL(env.NEXT_PUBLIC_RUNTIME_URL);
+export function internalRuntimeUrl(path: string, privateIngress = false) {
+  const origin = privateIngress ? env.RUNTIME_INTERNAL_URL : env.NEXT_PUBLIC_RUNTIME_URL;
+  if (!origin) throw new Error("Runtime URL is not configured.");
+  const base = new URL(origin);
   const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(base.hostname);
   if ((base.protocol !== "https:" && !(base.protocol === "http:" && loopback)) || base.username || base.password) {
     throw new Error("Runtime URL is not suitable for internal grants.");

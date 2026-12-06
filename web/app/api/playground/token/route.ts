@@ -37,6 +37,7 @@ export async function POST() {
   try {
     const grant = issueRuntimeGrant({
       sub: session.user.id, ws: workspace.id, plan: entitlements.plan,
+      funding_modes: ["hosted_free", "byok"],
       limits: {
         ...(period === "week" ? { runs_per_week: limit } : { runs_per_day: limit }),
         history_days: entitlements.historyDays,

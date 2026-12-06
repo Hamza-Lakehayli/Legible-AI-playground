@@ -9,6 +9,8 @@ import { RunState } from "@/components/console/run-state";
 import type { useRunSession } from "@/components/console/use-run-session";
 import type { WorkflowSpec } from "@/lib/builder/schema";
 import { RunDetailsPanel } from "./run-details-panel";
+import { FundingPicker } from "./funding-picker";
+import type { InferenceSelection, ProviderRoute } from "@/lib/providers";
 
 type Session = ReturnType<typeof useRunSession>;
 
@@ -20,6 +22,10 @@ export function RunDock({
   issues,
   graph,
   onShowNode,
+  onFunding,
+  onModelOptions,
+  fundingIncomplete,
+  modelTools,
 }: {
   session: Session;
   runInput: string;
@@ -27,6 +33,10 @@ export function RunDock({
   issues: string[];
   graph: Pick<WorkflowSpec, "nodes" | "edges">;
   onShowNode: (nodeId: string) => void;
+  onFunding: (selection: InferenceSelection | null | undefined) => void;
+  onModelOptions: (routes: ProviderRoute[]) => void;
+  fundingIncomplete: boolean;
+  modelTools: boolean;
 }) {
   const { busy, runState, error, approval, runId, events, runActive } = session;
   const [openedManually, setOpenedManually] = useState(false);
@@ -45,7 +55,8 @@ export function RunDock({
   const nodeIds = new Set(graph.nodes.map((node) => node.id));
 
   const canRun =
-    issues.length === 0 && !busy && !runActive && session.connection !== "uncertain" && session.connection !== "checking" && runInput.trim().length > 0;
+    issues.length === 0 && !fundingIncomplete && !busy && !runActive &&
+    session.connection !== "uncertain" && session.connection !== "checking" && runInput.trim().length > 0;
 
   return (
     <section
@@ -64,6 +75,8 @@ export function RunDock({
           </ul>
         </div>
       ) : null}
+      <FundingPicker disabled={busy || runActive} tools={modelTools} refreshKey={runId}
+        onChange={onFunding} onOptions={onModelOptions} />
 
       <div className="flex items-end gap-3 px-4 py-2.5">
         <div className="hidden shrink-0 pb-2 sm:block">

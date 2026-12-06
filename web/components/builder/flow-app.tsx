@@ -34,6 +34,7 @@ import { ArrowLeft, Download, ListTree, Plus, Save, Upload, Undo2, Redo2 } from 
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { useRunSession } from "@/components/console/use-run-session";
+import type { InferenceSelection, ProviderRoute } from "@/lib/providers";
 import {
   NODE_LABELS,
   collectAgents,
@@ -159,6 +160,8 @@ function FlowAppInner() {
   const [outlineOpen, setOutlineOpen] = useState(false);
   const [editorTab, setEditorTab] = useState<"canvas" | "code">("canvas");
   const [runInput, setRunInput] = useState(DEFAULT_WORKFLOW_INPUT);
+  const [inference, setInference] = useState<InferenceSelection | null | undefined>();
+  const [modelRoutes, setModelRoutes] = useState<ProviderRoute[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
   const persistence = useWorkflowPersistence(graph, draftResolved);
@@ -604,6 +607,7 @@ function FlowAppInner() {
     input,
     graph: toRuntimeGraph(graph),
     agents: collectAgents(graph),
+    ...inference,
   }));
   const workflowLocked = session.creationPending || session.runActive;
   const applyImportRef = useRef<(text: string) => void>(() => {});
@@ -1046,6 +1050,7 @@ function FlowAppInner() {
           key={selectedNode?.id ?? selectedEdge?.id ?? "none"}
           node={selectedNode}
           edge={selectedEdge}
+          modelRoutes={modelRoutes}
           onClose={() => {
             setRunFocusNodeId(null);
             setSelection(null);
@@ -1073,6 +1078,10 @@ function FlowAppInner() {
           issues={issues}
           graph={graph}
           onShowNode={showRunStepOnCanvas}
+          onFunding={setInference}
+          onModelOptions={setModelRoutes}
+          fundingIncomplete={inference === null}
+          modelTools={graph.nodes.some((node) => Boolean(node.config.agent?.tools.length))}
         />
 
         {picker ? (

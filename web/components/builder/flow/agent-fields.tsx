@@ -1,6 +1,8 @@
 "use client";
 
 import { Input } from "@/components/ui/input";
+import type { ProviderRoute } from "@/lib/providers";
+import { NodeModelPicker } from "./funding-picker";
 import {
   MCP_PRESETS,
   HOOK_PRESETS,
@@ -83,9 +85,11 @@ function ChipList({
 export function AgentFields({
   agent,
   onChange,
+  modelRoutes = [],
 }: {
   agent: AgentCard;
   onChange: (patch: Partial<AgentCard>) => void;
+  modelRoutes?: ProviderRoute[];
 }) {
   const toggleIn = <T,>(list: readonly T[], id: T): T[] =>
     list.includes(id) ? list.filter((item) => item !== id) : [...list, id];
@@ -108,20 +112,7 @@ export function AgentFields({
           className="h-7 px-2 text-[13px]"
         />
       </Field>
-      <Field
-        label="Model (optional)"
-        hint="Leave blank for the runtime default (NIM on server)."
-      >
-        <Input
-          value={agent.model ?? ""}
-          maxLength={120}
-          placeholder="runtime default"
-          onChange={(event) =>
-            onChange({ model: event.target.value.trim() || null })
-          }
-          className="h-7 px-2 font-mono text-xs"
-        />
-      </Field>
+      <NodeModelPicker routes={modelRoutes} model={agent.model} onChange={(model) => onChange({ model })} />
       <Field
         label="System prompt"
         hint="The runtime hands the task to the agent as the user message."
