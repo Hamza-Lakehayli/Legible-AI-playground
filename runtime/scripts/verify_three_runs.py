@@ -40,7 +40,7 @@ def issue_fixture_token(key, workspace, *, purpose="run"):
         "sub": str(uuid4()), "ws": workspace, "demo": "governed-agent",
         "iat": now, "exp": now + (300 if purpose == "run" else 30),
         "aud": "legible-runtime", "purpose": purpose,
-        "jti": str(uuid4()), "limits": {"runs_per_day": 15},
+        "jti": str(uuid4()), "plan": "free", "limits": {"runs_per_week": 10},
     }).encode()
     return f"{encoded(body)}.{encoded(key.sign(body))}"
 

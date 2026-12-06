@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { requireSession } from "@/lib/session";
 import { getWorkspaceForUser } from "@/lib/data/workspace";
-import { getEntitlements } from "@/lib/entitlements";
+import { FREE_QUOTA_RESET, getEntitlements } from "@/lib/entitlements";
 
 export const metadata: Metadata = {
   title: "Billing",
@@ -25,7 +25,7 @@ export default async function BillingPage() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Billing</h1>
         <p className="mt-1 text-sm text-muted">
-          View the plan and daily run allowance for your workspace.
+          View the plan and run allowance for your workspace.
         </p>
       </div>
 
@@ -37,7 +37,7 @@ export default async function BillingPage() {
           {[
             { label: "Plan", value: entitlements.plan },
             { label: "Status", value: entitlements.status },
-            { label: "Runs per day", value: String(entitlements.runsPerDay) },
+            { label: `Runs per ${entitlements.runQuota.period}`, value: String(entitlements.runQuota.limit) },
           ].map((item) => (
             <div key={item.label} className="bg-surface px-6 py-5">
               <p className="font-mono text-[11px] tracking-wide text-muted uppercase">
@@ -47,6 +47,9 @@ export default async function BillingPage() {
             </div>
           ))}
         </div>
+        {entitlements.runQuota.period === "week" && (
+          <p className="px-6 py-3 text-sm text-muted">{FREE_QUOTA_RESET}</p>
+        )}
         <p className="border-t border-line px-6 py-3 text-sm/6 text-muted">
           Paid plans are not available yet.
         </p>

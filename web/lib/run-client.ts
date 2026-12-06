@@ -8,6 +8,11 @@ export const LAST_WORKFLOW_SOURCE_RUN = "legible.lastWorkflowSourceRun";
 export async function responseError(response: Response): Promise<string> {
   try {
     const body = await response.json();
+    if (response.status === 429 && body?.detail?.code === "run_quota") {
+      return body.detail.period === "week"
+        ? "Weekly workspace run limit reached. Resets Monday at 00:00 UTC."
+        : "Daily workspace run limit reached. Resets at 00:00 UTC.";
+    }
     if (body?.detail?.code === "guardrail_blocked") return guardrailBlockedMessage(body.detail.category);
     const message = body?.error ?? body?.detail?.message ?? body?.detail;
     if (typeof message === "string") return message;

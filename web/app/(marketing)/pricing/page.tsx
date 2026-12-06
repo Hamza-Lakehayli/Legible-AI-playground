@@ -5,7 +5,7 @@ import { ButtonLink } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Container, Eyebrow, Section } from "@/components/ui/layout";
 import { getSession } from "@/lib/session";
-import { FREE_RUNS_PER_DAY } from "@/lib/entitlements";
+import { FREE_QUOTA_RESET, FREE_RUNS_PER_WEEK } from "@/lib/entitlements";
 import { PlaygroundEntryLink } from "@/components/transitions/playground-entry-link";
 
 export const metadata: Metadata = {
@@ -35,7 +35,7 @@ export default function PricingPage() {
           <p className="mt-3 font-mono text-3xl text-ink">$0</p>
           <ul className="mt-5 list-disc space-y-2 border-t border-line pt-5 pl-5 text-sm/6 text-muted">
             <li>Explore the visual editor without signing in.</li>
-            <li>Run up to {FREE_RUNS_PER_DAY} workflows per day per signed-in workspace.</li>
+            <li>{FREE_RUNS_PER_WEEK} hosted runs per workspace per week. {FREE_QUOTA_RESET}</li>
             <li>Review approvals, inspect results, and run the built-in evaluation.</li>
           </ul>
           <div className="mt-6 flex flex-wrap items-center gap-3">

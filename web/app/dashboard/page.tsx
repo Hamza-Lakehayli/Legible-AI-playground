@@ -3,7 +3,7 @@ import { redirect } from "next/navigation";
 import { ScrollText } from "lucide-react";
 import { requireSession } from "@/lib/session";
 import { getWorkspaceForUser } from "@/lib/data/workspace";
-import { getEntitlements } from "@/lib/entitlements";
+import { FREE_QUOTA_RESET, getEntitlements } from "@/lib/entitlements";
 import { listRuns } from "@/lib/data/runs";
 import { EmptyState } from "@/components/dashboard/empty-state";
 import { ButtonLink } from "@/components/ui/button";
@@ -31,7 +31,7 @@ export default async function DashboardPage() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">Overview</h1>
         <p className="mt-1 text-sm text-muted">
-          {workspace.name} — plan, daily run allowance, and recent activity.
+          {workspace.name} — plan, run allowance, and recent activity.
         </p>
       </div>
 
@@ -43,7 +43,7 @@ export default async function DashboardPage() {
         <dl className="grid grid-cols-2 gap-px bg-line">
           {[
             { label: "Plan", value: entitlements.plan },
-            { label: "Runs per day", value: String(entitlements.runsPerDay) },
+            { label: `Runs per ${entitlements.runQuota.period}`, value: String(entitlements.runQuota.limit) },
           ].map((item) => (
             <div key={item.label} className="bg-surface px-6 py-5">
               <dt className="font-mono text-[11px] tracking-wide text-muted uppercase">
@@ -53,6 +53,9 @@ export default async function DashboardPage() {
             </div>
           ))}
         </dl>
+        {entitlements.runQuota.period === "week" && (
+          <p className="px-6 py-3 text-sm text-muted">{FREE_QUOTA_RESET}</p>
+        )}
       </section>
 
       {/* Recent runs */}

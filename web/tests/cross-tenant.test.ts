@@ -106,7 +106,8 @@ describe("tenant isolation", () => {
       db.update(subscriptions).set(values).where(eq(subscriptions.id, subscription.id));
     async function expectCapabilities(enabled: boolean) {
       expect(await getEntitlements(workspaceAId)).toMatchObject({
-        plan: enabled ? "pro" : "free", runsPerDay: enabled ? 60 : 15,
+        plan: enabled ? "pro" : "free",
+        runQuota: enabled ? { period: "day", limit: 60 } : { period: "week", limit: 10 },
         canRevealWorkflowSource: enabled, canManageGuardrails: enabled,
       });
     }

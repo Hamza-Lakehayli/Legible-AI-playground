@@ -127,7 +127,9 @@ async function verifyProductionJourney(current) {
     await main.getByText("No runs recorded", { exact: true }).waitFor();
     await go("/dashboard/billing", "Billing");
     await main.getByText("Paid plans are not available yet.", { exact: true }).waitFor();
-    check((await main.innerText()).includes("15"), "Billing does not show the Free allowance");
+    await main.getByText("Runs per week", { exact: true }).waitFor();
+    await main.getByText("10", { exact: true }).waitFor();
+    await main.getByText("Resets Monday at 00:00 UTC.", { exact: true }).waitFor();
     await go("/pricing", "Build and run workflows for free.");
     await main.getByRole("link", { name: "Open Playground", exact: true }).click();
     await screen("Workflow Playground");

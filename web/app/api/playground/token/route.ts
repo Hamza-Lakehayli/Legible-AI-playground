@@ -33,10 +33,14 @@ export async function POST() {
     return NextResponse.json({ error: "Runtime URL is not configured." }, { status: 503 });
   }
   const entitlements = await getEntitlements(workspace.id);
+  const { period, limit } = entitlements.runQuota;
   try {
     const grant = issueRuntimeGrant({
       sub: session.user.id, ws: workspace.id, plan: entitlements.plan,
-      limits: { runs_per_day: entitlements.runsPerDay, history_days: entitlements.historyDays },
+      limits: {
+        ...(period === "week" ? { runs_per_week: limit } : { runs_per_day: limit }),
+        history_days: entitlements.historyDays,
+      },
     }, TOKEN_TTL_SECONDS);
     return NextResponse.json({ ...grant, runtimeUrl: env.NEXT_PUBLIC_RUNTIME_URL },
       { headers: { "Cache-Control": "private, no-store" } });

@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { requireSession } from "@/lib/session";
 import { getWorkspaceForUser } from "@/lib/data/workspace";
-import { getEntitlements } from "@/lib/entitlements";
+import { formatRunQuota, getEntitlements } from "@/lib/entitlements";
 import { signOutAction } from "@/actions/auth";
 import { DashboardNav } from "@/components/dashboard/dashboard-nav";
 import { Badge } from "@/components/ui/badge";
@@ -50,7 +50,7 @@ export default async function DashboardLayout({
 
           <div className="flex items-center gap-3">
             <Badge variant="accent">
-              {entitlements.plan} · {entitlements.runsPerDay} runs/day
+              {entitlements.plan} · {formatRunQuota(entitlements.runQuota)}
             </Badge>
             <span className="hidden text-sm text-muted md:inline">
               {session.user.email}

@@ -1,6 +1,6 @@
 # Commercial launch decision
 
-**Free only.** No public price or checkout until demand, costs, merchant approval, and the payout route are verified. Keep the approved daily Free limit at 15 per workspace; measure the cost of subsidizing it before widening the rollout.
+**Free only.** No public price or checkout until demand, costs, merchant approval, and the payout route are verified. The Free allowance is 10 hosted runs per workspace per calendar week (Monday reset at 00:00 UTC); measure its subsidy before widening the rollout.
 
 ## Morocco: proposed route
 
@@ -22,7 +22,7 @@ At the published [Paddle rate](https://www.paddle.com/pricing), a $9 base transa
 | Typical paid workspace | Observed median monthly usage, unavailable | Sum input/output token rates for each call at the model actually used; include the cost of charged attempts that later fall back. |
 | Heavy paid workspace | Observed p95 monthly usage, unavailable | Use observed per-run token/turn distributions and model fallback frequencies; price long-tail usage separately. |
 | Full paid allowance | 1,800/mo | Multiply the plausible heavy per-run cost by 1,800, then subtract support, refund losses, payout/FX, share of VM/DB and Free subsidy from $8.05. |
-| Full Free allowance | 450/mo | Same hosted per-run cost without subscription revenue. Multiply by the expected number of active Free workspaces to budget subsidy. |
+| Full Free allowance | 40 per four complete UTC weeks | A calendar month can intersect up to six weekly windows (up to 60 runs if each intersecting window’s full allowance is used inside that month). Use observed timing and workspace activity when budgeting the subsidy. |
 
 Per call: `(input tokens × input rate per million + output tokens × output rate per million) / 1,000,000`. Add retry and fallback calls using their own rates. Per workspace contribution: `net receipts − measured inference − allocated fixed costs − refund/FX/support reserve − allocated Free subsidy`. Enter current production-eligible prices, limits and terms for both models, average VM/DB bill, and measured costs from staging use; no production-rate or vendor cost has been inferred from fixture tokens. Personal provider keys are not part of this release and are excluded from the scenario.
 

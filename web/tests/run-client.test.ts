@@ -4,6 +4,14 @@ import { watchRunStream } from "../lib/run-stream";
 
 const token = () => ({ token: "test-only", expiresAt: Date.now() / 1000 + 300, runtimeUrl: "http://runtime.test" });
 
+it("distinguishes weekly workspace exhaustion from daily quota and auth throttles", async () => {
+  const response = (detail: object) => Response.json({ detail }, { status: 429 });
+  expect(await responseError(response({ code: "run_quota", period: "week" }))).toContain("Monday at 00:00 UTC");
+  expect(await responseError(response({ code: "run_quota", period: "day" }))).toContain("Daily workspace");
+  expect(await responseError(Response.json({ error: "Too many token requests." }, { status: 429 })))
+    .toBe("Too many token requests.");
+});
+
 it("explains recognized guardrail categories without echoing upstream diagnostics", async () => {
   const blocked = (category: unknown) => Response.json({
     detail: { code: "guardrail_blocked", category, message: "synthetic-canary@example.test" },

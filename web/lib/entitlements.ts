@@ -8,22 +8,29 @@ import { subscriptions } from "@/lib/db/schema";
  * The runtime never reads billing tables — it only ever sees these
  * numbers inside the signed run token.
  */
+export type RunQuota = { period: "week" | "day"; limit: number };
+
 export type Entitlements = {
   plan: "free" | "pro";
   status: string;
-  runsPerDay: number;
+  runQuota: RunQuota;
   historyDays: number;
   priorityQueue: boolean;
   canRevealWorkflowSource: boolean;
   canManageGuardrails: boolean;
 };
 
-export const FREE_RUNS_PER_DAY = 15;
+export const FREE_RUNS_PER_WEEK = 10;
+export const FREE_QUOTA_RESET = "Resets Monday at 00:00 UTC.";
+
+export function formatRunQuota({ limit, period }: RunQuota) {
+  return `${limit} runs per ${period}`;
+}
 
 const FREE: Entitlements = {
   plan: "free",
   status: "free",
-  runsPerDay: FREE_RUNS_PER_DAY,
+  runQuota: { period: "week", limit: FREE_RUNS_PER_WEEK },
   historyDays: 7,
   priorityQueue: false,
   canRevealWorkflowSource: false,
@@ -33,7 +40,7 @@ const FREE: Entitlements = {
 const PRO: Entitlements = {
   plan: "pro",
   status: "active",
-  runsPerDay: 60,
+  runQuota: { period: "day", limit: 60 },
   historyDays: 90,
   priorityQueue: true,
   canRevealWorkflowSource: true,

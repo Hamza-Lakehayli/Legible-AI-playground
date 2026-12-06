@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import { Suspense } from "react";
 import { RegisterForm } from "@/components/auth/register-form";
 import { Container, Section } from "@/components/ui/layout";
-import { FREE_RUNS_PER_DAY } from "@/lib/entitlements";
+import { FREE_QUOTA_RESET, FREE_RUNS_PER_WEEK } from "@/lib/entitlements";
 
 export const metadata: Metadata = {
   title: "Create an account",
@@ -18,7 +18,7 @@ export default function RegisterPage({ searchParams }: PageProps<"/register">) {
           Create your workspace
         </h1>
         <p className="mt-2 text-sm/6 text-muted">
-          Run up to {FREE_RUNS_PER_DAY} workflows per day in your personal workspace.
+          {FREE_RUNS_PER_WEEK} hosted runs per week in your personal workspace. {FREE_QUOTA_RESET}
           No payment details needed.
         </p>
         <div className="mt-8 rounded-panel border border-line bg-surface p-6">
