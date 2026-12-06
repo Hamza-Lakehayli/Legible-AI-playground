@@ -145,6 +145,50 @@ def test_reasoning_only_reply_uses_fallback(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize(("provider", "change", "message"), [
+    ("openai", {}, {"content": None, "finish_reason": "content_filter"}),
+    ("openai", {}, {"content": "filtered text", "finish_reason": "content_filter"}),
+    ("openai", {}, {"content": "refused text", "refusal": "private refusal"}),
+    ("openai", {"model": "unexpected"}, {"content": "text"}),
+    ("openrouter", {"provider": "unexpected"}, {"content": "text"}),
+])
+def test_terminal_response_never_dispatches_a_fallback(monkeypatch, provider, change, message):
+    calls = []
+
+    async def handler(request):
+        model = json.loads(request.content)["model"]
+        calls.append(model)
+        if model == "secondary":
+            return httpx.Response(200, json={"model": model, **_COMPLETION})
+        result = {"model": model, "provider": "Expected", "choices": [{
+            "message": {key: value for key, value in message.items() if key != "finish_reason"},
+            "finish_reason": message.get("finish_reason"),
+        }], **change}
+        return httpx.Response(200, json=result)
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(models.httpx, "AsyncClient",
+                        lambda **opts: client(transport=httpx.MockTransport(handler), **opts))
+
+    async def authorize(_):
+        return "fixture", None
+
+    targets = (
+        models.DispatchTarget("primary", models.ChatAdapter(provider, "https://fixture.test", "expected", "Expected"),
+                              8192, 700, authorize),
+        models.DispatchTarget("secondary", models.ChatAdapter("groq", "https://fixture.test"),
+                              8192, 700, authorize),
+    )
+    token = models.inference_targets.set(targets)
+    try:
+        with pytest.raises(models.ModelRequestError) as failure:
+            run()
+        assert calls == ["primary"]
+        assert "private refusal" not in str(failure.value)
+    finally:
+        models.inference_targets.reset(token)
+
+
 @pytest.mark.parametrize("action", ["keep", "cancel", "pending"])
 def test_slow_completion_prompt_controls_the_same_request(monkeypatch, action):
     calls = []

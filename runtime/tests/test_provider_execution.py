@@ -17,19 +17,74 @@ from app.demos import governed_agent
 from app.hosted_budget import reserve_attempt
 from app.provider_connections import CredentialScope, decrypt_key, encrypt_key
 from app.providers import Route, adapter_for, approved_routes
-from tests.test_runs import _async_value, _auth, _b64, _no_op, _token
+from tests.test_runs import _Pool, _async_value, _auth, _b64, _no_op, _token
 
 
 CANARY = "synthetic-user-provider-key-NOT-REAL"
 
 
 def fixture_route(provider="openai", model="fixture-chat", **overrides):
-    return dict(provider_id=provider, model_id=model, modes=["byok", "hosted_free"], status="approved",
+    return {**dict(provider_id=provider, model_id=model, modes=["byok", "hosted_free"], status="approved",
                 revision="fixture-a", expires_at=datetime.now(timezone.utc) + timedelta(days=1),
                 disclosure="Synthetic fixture", supports_tools=True, max_input_tokens=8192, max_output_tokens=1000,
                 tariff="verified_zero", no_billable_overflow=True, quota_scope="fixture-account",
                 requests_per_minute=10, tokens_per_minute=1_000_000, requests_per_day=10,
-                tokens_per_day=1_000_000, **overrides)
+                tokens_per_day=1_000_000), **overrides}
+
+
+def test_paid_secondary_requires_independent_approval():
+    settings = Settings(
+        provider_routes=[fixture_route("groq", "free", priority=1),
+                         fixture_route("openai", "paid", priority=2, tariff="verified_paid")],
+        hosted_provider_keys={"groq": CANARY, "openai": CANARY},
+        hosted_model_rates={"openai:paid": dict(input_microusd_per_million=100000,
+            output_microusd_per_million=200000, max_billable_input_tokens=8192, max_billable_output_tokens=1000)},
+        hosted_run_budget_microusd=10_000, hosted_workspace_month_budget_microusd=10_000,
+        hosted_global_month_budget_microusd=10_000,
+    )
+
+    def pin():
+        return asyncio.run(provider_routing.pin_selection(None, settings, {}, "hosted_free", None, tools=True))
+
+    assert [route.model_id for route in pin().routes] == ["free"]
+    settings.provider_routes[1]["allow_paid_fallback"] = True
+    assert [route.model_id for route in pin().routes] == ["free", "paid"]
+
+
+@pytest.mark.parametrize(("scope", "mode", "status"), [
+    ({}, "hosted_free", 201), ({"funding_modes": ["hosted_free"]}, "hosted_free", 201),
+    ({"funding_modes": ["byok"]}, "hosted_free", 403),
+    ({"funding_modes": None}, "hosted_free", 403),
+    ({"funding_modes": ["hosted_free", []]}, "hosted_free", 403),
+    ({"funding_modes": []}, "hosted_free", 403),
+])
+def test_funding_scope_applies_to_new_signed_admissions(monkeypatch, scope, mode, status):
+    from fastapi.testclient import TestClient
+
+    pool, key = _Pool(), Ed25519PrivateKey.generate()
+    settings = Settings(runtime_token_public_key=_b64(key.public_key().public_bytes_raw()),
+                        legacy_inference_enabled=True, byok_enabled=True)
+    monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
+    monkeypatch.setattr(runs, "get_settings", lambda: settings)
+    monkeypatch.setattr(runs, "_schedule_worker", lambda *args: None)
+    auth = _auth(_token(key, str(uuid4()), **scope))
+    body = {"input": "fixture"}
+    if mode == "byok":
+        body["funding_mode"] = mode
+    response = TestClient(main.app).post("/runs", headers=auth, json=body)
+    assert response.status_code == status, response.text
+    assert len(pool.connection.usage) == (status == 201)
+
+
+def test_static_eligibility_excludes_missing_hosted_price_before_admission():
+    settings = Settings(provider_routes=[fixture_route(tariff="verified_paid")],
+                        hosted_provider_keys={"openai": CANARY})
+    assert not approved_routes(settings, "hosted_free")
+    assert approved_routes(settings, "byok")
+    with pytest.raises(model_requests.ProviderUnavailable):
+        asyncio.run(provider_routing.pin_selection(
+            None, settings, {}, "hosted_free", None, tools=False,
+        ))
 
 
 def test_gateway_is_pinned_and_unknown_or_expired_routes_stay_disabled():
