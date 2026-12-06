@@ -1,28 +1,10 @@
 import Image from "next/image";
+import { ButtonLink } from "@/components/ui/button";
 import { ArrowUpRight } from "lucide-react";
 import { ApprovalPreview } from "@/components/marketing/previews";
 import { ConsolePreview } from "@/components/marketing/console-preview";
 import { PlaygroundEntryLink } from "@/components/transitions/playground-entry-link";
 import { Container, Section } from "@/components/ui/layout";
-
-const modelProviders = [
-  { name: "OpenAI", icon: "openai" },
-  { name: "Anthropic", icon: "anthropic" },
-  { name: "Google Gemini", icon: "gemini" },
-  { name: "Mistral", icon: "mistral" },
-  { name: "NVIDIA", icon: "nvidia" },
-  { name: "Groq", icon: "groq" },
-  { name: "AWS Bedrock", icon: "bedrock" },
-  { name: "DeepSeek", icon: "deepseek" },
-  { name: "Cohere", icon: "cohere" },
-  { name: "xAI", icon: "xai" },
-  { name: "OpenRouter", icon: "openrouter" },
-];
-
-const localRuntimes = [
-  { name: "Ollama", icon: "ollama" },
-  { name: "llama.cpp", icon: "llama-cpp" },
-];
 
 export function CanvasSection() {
   return (
@@ -36,57 +18,12 @@ export function CanvasSection() {
                 A clear view of the whole workflow.
               </h2>
               <p className="mt-4 text-base/7 text-muted">
-                Compose agents, decisions, and model steps while keeping the whole
-                workflow in view.
+                Start with a refund review. Follow the support agent from order
+                lookup to the approval decision and inspect the result in the same canvas.
               </p>
-              <div className="home-provider-ecosystem mt-7 min-w-0 border-t border-line pt-4">
-                <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-sm/6">
-                  <p className="font-medium text-ink">Model providers</p>
-                  <span className="text-xs text-muted">Planned integrations</span>
-                </div>
-                <ul aria-label="A selection of model providers available through LangChain, planned for Legible" className="mt-3 flex min-w-0 snap-x gap-3 overflow-x-auto pb-2 text-[9px]/3 sm:grid sm:grid-cols-4 sm:gap-x-2 sm:gap-y-2 sm:overflow-visible">
-                  {modelProviders.map(({ name, icon }) => (
-                    <li key={name} className="flex w-14 shrink-0 snap-start flex-col items-center gap-1.5 text-center sm:w-auto sm:min-w-0">
-                      <span aria-hidden="true" className="grid size-8 place-items-center rounded-lg border border-line bg-surface text-accent-ink shadow-[0_1px_2px_oklch(20%_0.01_90_/_0.06),0_5px_12px_-8px_oklch(20%_0.01_90_/_0.16)] sm:size-8">
-                        <Image
-                          src={`/images/providers/${icon}.svg`}
-                          alt=""
-                          aria-hidden="true"
-                          width={24}
-                          height={24}
-                          unoptimized
-                          className="size-6"
-                        />
-                      </span>
-                      <span className="text-[9px]/3 text-muted sm:text-[10px]/3">{name}</span>
-                    </li>
-                  ))}
-                </ul>
-                <div className="home-local-models mt-3 border-t border-line pt-3">
-                  <p className="text-xs font-medium text-accent-ink">Locally hosted</p>
-                  <ul aria-label="Local model runtimes" className="mt-3 grid grid-cols-4 gap-x-2 gap-y-2 pb-2">
-                    {localRuntimes.map(({ name, icon }) => (
-                      <li key={name} className="flex min-w-0 flex-col items-center gap-1.5 text-center">
-                        <span aria-hidden="true" className="grid size-8 place-items-center rounded-lg border border-line bg-surface shadow-[0_1px_2px_oklch(20%_0.01_90_/_0.06),0_5px_12px_-8px_oklch(20%_0.01_90_/_0.16)]">
-                          <Image
-                            src={`/images/providers/${icon}.svg`}
-                            alt=""
-                            aria-hidden="true"
-                            width={24}
-                            height={24}
-                            unoptimized
-                            className="size-6"
-                          />
-                        </span>
-                        <span className="text-[9px]/3 text-muted sm:text-[10px]/3">{name}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-                <p className="mt-3 text-xs/5 text-muted">
-                  Current demo: NVIDIA. Capabilities vary by model.
-                </p>
-              </div>
+              <ButtonLink href="/offerings" variant="secondary" className="mt-6">
+                Explore examples <ArrowUpRight className="size-4" aria-hidden />
+              </ButtonLink>
             </div>
             <figure className="order-1 w-full min-w-0 lg:order-2">
               <div className="home-product-visual">

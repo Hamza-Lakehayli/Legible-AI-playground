@@ -6,7 +6,7 @@ import { Container, Eyebrow, Section } from "@/components/ui/layout";
 export const metadata: Metadata = {
   title: "About",
   description:
-    "An independent AI engineering showcase: what it is, how it is built, and what it deliberately does not claim.",
+    "How Legible helps developers build and inspect AI workflows with human approvals.",
   alternates: { canonical: "/about" },
 };
 
@@ -16,32 +16,27 @@ export default function AboutPage() {
       <Container className="max-w-3xl">
         <Eyebrow>About</Eyebrow>
         <h1 className="mt-3 text-4xl font-semibold tracking-tight text-balance md:text-5xl">
-          Engineering shown as engineering.
+          Understand what your agents do.
         </h1>
 
         <div className="mt-10 space-y-6 text-[17px]/8 text-ink">
           <p>
-            This site is a working demonstration, not a brochure. Every capability
-            described on the work pages runs here: an agent that plans against declared
-            tools, a policy layer that pauses risky actions, a supervisor that shows its
-            delegations, MCP servers whose forms are generated from their own schemas.
+            Legible is a Playground for developers building AI workflows. Start with
+            a refund review: inspect the tool arguments, make the approval decision,
+            and follow the execution step by step.
           </p>
           <p>
-            The things I care about are the unglamorous parts — validation at the
-            boundaries, permissions that live in code rather than in a prompt, event
-            traces with sequence numbers, quotas that degrade politely. Those parts
-            decide whether agent software survives contact with production, so they are
-            the parts this showcase makes visible.
+            The canvas is open to explore. Sign in to run a workflow, inspect its output
+            and usage, and copy the Python source recorded for that run.
           </p>
         </div>
 
         <div className="mt-12 border-t border-line pt-10">
           <h2 className="text-2xl font-semibold tracking-tight">What this site is</h2>
           <ul className="mt-4 list-disc space-y-2 pl-5 text-[15px]/7 text-muted">
-            <li>A showcase: billing runs in Polar sandbox mode with test cards — nothing is sold.</li>
-            <li>A sandbox: every demo tool is a mock or read-only over seeded data, with no outbound network access.</li>
-            <li>Honest about state: recorded runs say they are recorded; limits and failures are designed screens, not surprises.</li>
-            <li>Not a source of testimonials, client logos, or invented performance numbers — the demos are the evidence.</li>
+            <li>Hosted runs send your inputs to a model provider. Use sample data and keep sensitive information out of run inputs.</li>
+            <li>The refund tools operate on seeded demo data. They do not issue real refunds.</li>
+            <li>The Examples pages label runnable workflows and illustrations separately.</li>
           </ul>
         </div>
 
@@ -52,8 +47,7 @@ export default function AboutPage() {
               { label: "Web app", value: "Next.js 16 App Router · Server Components · Tailwind CSS" },
               { label: "Runtime", value: "Python FastAPI service — agents, policies, SSE" },
               { label: "Database", value: "PostgreSQL with two schemas: web (Next.js) and runtime (FastAPI)" },
-              { label: "Model", value: "NVIDIA-hosted NIM endpoint, OpenAI-compatible, free tier" },
-              { label: "Billing", value: "Polar (merchant of record), sandbox mode" },
+              { label: "Model", value: "NVIDIA-hosted model for the Playground" },
               { label: "Auth", value: "Auth.js — credentials first, JWT sessions, personal workspaces" },
             ].map((row) => (
               <div key={row.label} className="grid gap-1 px-5 py-4 sm:grid-cols-[160px_1fr] sm:gap-6">
@@ -65,9 +59,9 @@ export default function AboutPage() {
         </div>
 
         <div className="mt-12 flex flex-wrap gap-3">
-          <ButtonLink href="/offerings">Explore the work</ButtonLink>
+          <ButtonLink href="/offerings">Explore examples</ButtonLink>
           <PlaygroundEntryLink variant="secondary">
-            Try a demo
+            Open Playground
           </PlaygroundEntryLink>
         </div>
       </Container>

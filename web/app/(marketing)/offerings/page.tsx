@@ -5,9 +5,9 @@ import { Container, Eyebrow, Section } from "@/components/ui/layout";
 import { getOfferings } from "@/lib/data/offerings";
 
 export const metadata: Metadata = {
-  title: "Work",
+  title: "Examples",
   description:
-    "Agents, governed agents, multi-agent systems, MCP servers, skills, automations, and consulting — each with a runnable demo.",
+    "Try the governed refund workflow and explore illustrated patterns for agent systems.",
   alternates: { canonical: "/offerings" },
 };
 
@@ -18,13 +18,13 @@ export default async function OfferingsPage() {
     <Section>
       <Container>
         <div className="max-w-2xl">
-          <Eyebrow>Work / Offerings</Eyebrow>
+          <Eyebrow>Examples</Eyebrow>
           <h1 className="mt-3 text-4xl font-semibold tracking-tight text-balance md:text-5xl">
-            Everything here runs. That is the point.
+            Start with a governed refund.
           </h1>
           <p className="mt-4 text-lg/8 text-muted">
-            Each offering pairs a written explanation with a playground demo. The
-            interfaces shown on these pages are the real ones.
+            Run the refund example in the Playground. The other examples explain
+            patterns you can use when designing AI workflows.
           </p>
         </div>
 
@@ -38,7 +38,8 @@ export default async function OfferingsPage() {
                 <div>
                   <p className="text-sm font-medium text-ink">{offering.title}</p>
                   <p className="font-mono text-[11px] tracking-wide text-muted uppercase">
-                    {offering.kindLabel}
+                    {offering.slug === "governed-agents" ? "Runnable example" :
+                      offering.kind === "consulting" ? "Consulting scopes" : "Illustrated pattern"}
                   </p>
                 </div>
                 <div className="max-w-xl">
