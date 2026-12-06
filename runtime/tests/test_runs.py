@@ -74,6 +74,10 @@ def test_runtime_bounds_json_before_reservation(monkeypatch, path, chunks, decla
     scope = {"ws": str(uuid4()), "sub": str(uuid4()), "demo": "governed-agent"}
     monkeypatch.setattr(runs, "_claims_from_request", lambda *args, **kwargs: scope)
     monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
+    monkeypatch.setattr(runs, "get_settings", lambda: SimpleNamespace(
+        legacy_inference_enabled=True, nvidia_model="fixture",
+        max_active_runs=8, max_active_runs_per_workspace=2,
+    ))
     monkeypatch.setattr(runs, "_schedule_worker", lambda *args: None)
     headers = {"Content-Type": "application/json"}
     if declared:
