@@ -18,6 +18,7 @@ import type { RunEvent } from "@/components/console/use-run-session";
 import type { RunStateKind } from "@/components/console/run-state";
 import { evaluateRefundRun } from "./run-evaluation";
 import { guardrailLabel } from "@/lib/guardrail-labels";
+import { describeProviderUsage } from "@/lib/provider-usage";
 import {
   getCompletedRunOutput,
   getCompletedRunUsage,
@@ -293,6 +294,10 @@ export function RunDetailsPanel({
   const steps = groupWorkflowSteps(events);
   const output = getCompletedRunOutput(events);
   const usage = getCompletedRunUsage(events);
+  const inputUsage = usage?.providerUsage ? describeProviderUsage(usage.providerUsage.input)
+    : typeof usage?.inputTokens === "number" ? formatCount(usage.inputTokens) : null;
+  const outputUsage = usage?.providerUsage ? describeProviderUsage(usage.providerUsage.output)
+    : typeof usage?.outputTokens === "number" ? formatCount(usage.outputTokens) : null;
   const guardrailVersion = events.find((event) => event.type === "run.started")?.payload.guardrail_version;
   const guardrailFindings = events.filter((event) => event.type === "guardrail.applied");
   const runStart = events.find((event) => event.type === "run.started")?.payload;
@@ -589,23 +594,23 @@ export function RunDetailsPanel({
         >
           {usage ? (
             <dl className="flex flex-wrap gap-x-8 gap-y-3 px-2 py-3">
-              {usage.inputTokens !== null ? (
+              {inputUsage !== null ? (
                 <div>
                   <dt className="font-mono text-[10px] text-muted uppercase">
                     Input tokens
                   </dt>
                   <dd className="mt-1 text-sm font-medium text-ink">
-                    {formatCount(usage.inputTokens)}
+                    {inputUsage}
                   </dd>
                 </div>
               ) : null}
-              {usage.outputTokens !== null ? (
+              {outputUsage !== null ? (
                 <div>
                   <dt className="font-mono text-[10px] text-muted uppercase">
                     Output tokens
                   </dt>
                   <dd className="mt-1 text-sm font-medium text-ink">
-                    {formatCount(usage.outputTokens)}
+                    {outputUsage}
                   </dd>
                 </div>
               ) : null}

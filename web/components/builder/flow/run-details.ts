@@ -1,4 +1,5 @@
 import type { RunEvent } from "@/components/console/use-run-session";
+import { parseProviderUsage, type ProviderUsage } from "@/lib/provider-usage";
 
 export type WorkflowStepStatus =
   | "running"
@@ -22,6 +23,7 @@ export type WorkflowRunStep = {
 export type RunUsage = {
   inputTokens: number | null;
   outputTokens: number | null;
+  providerUsage?: ProviderUsage;
 };
 
 export type RunFailure = {
@@ -180,6 +182,16 @@ export function getCompletedRunOutput(events: RunEvent[]): string | null {
 }
 
 export function getCompletedRunUsage(events: RunEvent[]): RunUsage | null {
+  const summary = events.findLast((event) => event.type.startsWith("run.")
+    && Object.hasOwn(event.payload, "provider_usage_summary"));
+  if (summary) {
+    const providerUsage = parseProviderUsage(summary.payload.provider_usage_summary);
+    return {
+      inputTokens: providerUsage.input.status === "unknown" ? null : providerUsage.input.knownTokens,
+      outputTokens: providerUsage.output.status === "unknown" ? null : providerUsage.output.knownTokens,
+      providerUsage,
+    };
+  }
   const completed = [...events]
     .reverse()
     .find((event) => event.type === "run.completed");

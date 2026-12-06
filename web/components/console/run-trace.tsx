@@ -1,5 +1,7 @@
 "use client";
 
+import { describeProviderUsage, parseProviderUsage } from "@/lib/provider-usage";
+
 import {
   CircleCheck,
   CircleDot,
@@ -82,10 +84,12 @@ export function eventDetail(event: RunEvent): string {
     return String(payload.message ?? payload.code ?? "The run ended.");
   }
   if (event.type === "run.completed") {
-    if (payload.steps) {
-      return `${String(payload.steps)} steps · ${String(payload.tokens_in ?? 0)} input tokens · ${String(payload.tokens_out ?? 0)} output tokens`;
+    const steps = payload.steps ? `${String(payload.steps)} steps · ` : "";
+    if (!Object.hasOwn(payload, "provider_usage_summary")) {
+      return `${steps}${String(payload.tokens_in ?? 0)} input tokens · ${String(payload.tokens_out ?? 0)} output tokens`;
     }
-    return `${String(payload.tokens_in ?? 0)} input tokens · ${String(payload.tokens_out ?? 0)} output tokens`;
+    const usage = parseProviderUsage(payload.provider_usage_summary);
+    return `${steps}Input tokens: ${describeProviderUsage(usage.input)} · Output tokens: ${describeProviderUsage(usage.output)}`;
   }
   return String(payload.model ?? payload.demo ?? event.type);
 }
