@@ -115,14 +115,19 @@ def test_rate_limit_holds_dispatch_and_isolates_the_other_account(monkeypatch):
     async def scenario():
         pool = await asyncpg.create_pool(url, min_size=1, max_size=3)
         workspace, actor, owner = uuid4(), uuid4(), uuid4()
+        signing_key = Ed25519PrivateKey.generate()
         first_scope, other_scope = str(uuid4()), str(uuid4())
         run_id = f"cooldown_{uuid4().hex}"
         settings = Settings(
+            runtime_token_public_key=_b64(signing_key.public_key().public_bytes_raw()),
             hosted_provider_keys={"openai": CANARY, "groq": CANARY},
             provider_routes=[fixture_route("openai", "primary", quota_scope=first_scope, priority=1),
                              fixture_route("groq", "secondary", quota_scope=other_scope, priority=2)],
         )
         monkeypatch.setattr(provider_routing, "get_settings", lambda: settings)
+        monkeypatch.setattr(runs, "get_settings", lambda: settings)
+        monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
+        monkeypatch.setattr(runs, "_schedule_worker", lambda *args: None)
         requests = []
 
         async def provider(request):
@@ -150,9 +155,29 @@ def test_rate_limit_holds_dispatch_and_isolates_the_other_account(monkeypatch):
                    VALUES ($1,$2,$3,'governed-agent','running',$4,clock_timestamp()+interval '5 minutes')""",
                 run_id, workspace, actor, owner,
             )
+            mode_body = {"input": "fixture", "funding_mode": "hosted_free",
+                         "model_selection": {"provider_id": "openai", "model_id": "primary"},
+                         "request_id": str(uuid4())}
+            auth = _auth(_token(signing_key, str(workspace), sub=str(actor)))
+            async with client(transport=httpx.ASGITransport(app=main.app), base_url="http://runtime") as api:
+                admitted = await api.post("/runs", headers=auth, json=mode_body)
+                assert admitted.status_code == 201, admitted.text
             with pytest.raises(model_requests.ProviderRateLimited) as first:
                 await complete()
             assert first.value.retry_at and requests == ["primary"]
+            async with client(transport=httpx.ASGITransport(app=main.app), base_url="http://runtime") as api:
+                rejection = await api.post("/runs", headers=auth, json={**mode_body, "request_id": str(uuid4())})
+                assert rejection.status_code == 429 and rejection.headers["Retry-After"]
+                assert rejection.json()["detail"]["code"] == "provider_rate_limited"
+                assert (await api.post("/runs", headers=auth, json=mode_body)).json() == admitted.json()
+            assert await pool.fetchval("SELECT sum(runs) FROM runtime.usage_daily WHERE workspace_id=$1", workspace) == 1
+            assert await provider_routing.hosted_routes_available(pool, settings)
+            await record_cooldown(pool, ("hosted_free", "groq", other_scope), "20")
+            assert not await provider_routing.hosted_routes_available(pool, settings)
+            await pool.execute("DELETE FROM runtime.provider_cooldowns WHERE scope=$1", other_scope)
+            pinned = await provider_routing.pin_selection(pool, settings, {}, "hosted_free", None, tools=False)
+            promoted = await provider_routing.playable_binding(pool, settings, pinned)
+            assert promoted.secondary_only and [route.model_id for route in promoted.routes] == ["secondary"]
             assert tuple(await pool.fetchrow(
                 """SELECT tariff,settled_microusd FROM runtime.hosted_model_attempts WHERE run_id=$1""", run_id,
             )) == ("verified_zero", None)
@@ -167,13 +192,15 @@ def test_rate_limit_holds_dispatch_and_isolates_the_other_account(monkeypatch):
             await complete()
             assert requests == ["primary", "secondary", "primary"]
         finally:
-            await pool.execute("DELETE FROM runtime.provider_cooldowns WHERE scope=$1", first_scope)
+            await pool.execute("DELETE FROM runtime.provider_cooldowns WHERE scope=ANY($1::text[])",
+                               [first_scope, other_scope])
             await pool.execute(
                 """DELETE FROM runtime.provider_quota_reservations WHERE attempt_id IN
                    (SELECT id FROM runtime.hosted_model_attempts WHERE run_id=$1)""", run_id,
             )
             await pool.execute("DELETE FROM runtime.hosted_model_attempts WHERE run_id=$1", run_id)
-            await pool.execute("DELETE FROM runtime.runs WHERE id=$1", run_id)
+            await pool.execute("DELETE FROM runtime.runs WHERE workspace_id=$1", workspace)
+            await pool.execute("DELETE FROM runtime.usage_daily WHERE workspace_id=$1", workspace)
             await pool.close()
 
     asyncio.run(scenario())

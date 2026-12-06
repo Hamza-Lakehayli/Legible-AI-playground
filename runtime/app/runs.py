@@ -27,7 +27,10 @@ from langsmith import tracing_context
 from .workspace_policy import change_policy, policy_summary, read_policy
 from .hosted_budget import reserve_attempt
 from .provider_connections import router as provider_router
-from .provider_routing import ModelSelection, RunInference, dispatch_targets, funding_authorized, inference_binding, pin_selection
+from .provider_routing import (
+    ModelSelection, RunInference, dispatch_targets, funding_authorized, hosted_routes_available,
+    inference_binding, pin_selection, playable_binding,
+)
 from .providers import Funding, approved_routes
 from .builder import (
     AgentSpec,
@@ -50,7 +53,7 @@ from .demos.governed_agent import (
     execute_governed_agent,
 )
 from .workflow_checkpoints import claim_resume, save_checkpoint
-from .model_requests import ModelRequestCancelled, ProviderUnavailable, inference_targets, model_wait_control
+from .model_requests import ModelRequestCancelled, ProviderRateLimited, ProviderUnavailable, inference_targets, model_wait_control
 
 router = APIRouter()
 router.include_router(provider_router)
@@ -934,6 +937,11 @@ async def start_run(request: Request) -> dict:
                                          if node.type == "llm" and node.config.get("model"))
                     binding = await pin_selection(conn, settings, claims, mode, body.model_selection,
                                                   tools=tools, overrides=overrides)
+                    binding = await playable_binding(conn, settings, binding)
+                except ProviderRateLimited as exc:
+                    now = await conn.fetchval("SELECT clock_timestamp()")
+                    wait = max(1, math.ceil((exc.retry_at - now).total_seconds()))
+                    raise HTTPException(429, exc.public(), headers={"Retry-After": str(wait)}) from None
                 except ProviderUnavailable as exc:
                     raise HTTPException(422, {"code": "provider_unavailable", "message": str(exc)}) from None
             elif getattr(settings, "legacy_inference_enabled", None) is False and (
@@ -995,9 +1003,8 @@ async def provider_allowances(request: Request):
             "hosted_free": await read("usage_daily", *_run_quota(claims)),
             "byok": await read("byok_usage_daily", "day", settings.byok_daily_limit),
             "accepting": bool(flags and flags["accepting"]),
-            "hosted_available": bool(flags and flags["accepting"] and flags["billing_safe"] and any(
-                r.provider_id in settings.hosted_provider_keys for r in approved_routes(settings, "hosted_free")
-            )),
+            "hosted_available": bool(flags and flags["accepting"] and flags["billing_safe"]
+                                     and await hosted_routes_available(conn, settings)),
         }
     return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
 

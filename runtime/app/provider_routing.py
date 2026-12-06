@@ -45,6 +45,7 @@ class RunInference(BaseModel):
     connection: UUID | None = None
     generation: int | None = None
     overrides: list[PinnedRoute] = Field(default_factory=list, max_length=40)
+    secondary_only: bool = False
 
     def public(self):
         return {"funding_mode": self.mode, "routes": [
@@ -102,6 +103,34 @@ async def pin_selection(conn, settings, claims, mode: Funding, selection, *, too
                         overrides=extra)
 
 
+async def playable_binding(conn, settings, binding: RunInference) -> RunInference:
+    configured = {route.key: route for route in approved_routes(settings, binding.mode)}
+
+    async def deadline(pinned):
+        route = configured.get(f"{pinned.provider_id}:{pinned.model_id}")
+        if route is None or PinnedRoute.from_route(route) != pinned:
+            raise ProviderUnavailable("The pinned provider route is unavailable.")
+        return await active_cooldown(conn, _cooldown_key(binding, route))
+
+    primary = await deadline(binding.routes[0])
+    if primary is not None:
+        if len(binding.routes) == 2 and await deadline(binding.routes[1]) is None:
+            return binding.model_copy(update={"routes": binding.routes[1:], "secondary_only": True})
+        raise ProviderRateLimited(primary)
+    for override in binding.overrides:
+        retry_at = await deadline(override)
+        if retry_at is not None:
+            raise ProviderRateLimited(retry_at)
+    return binding
+
+
+async def hosted_routes_available(conn, settings):
+    for route in approved_routes(settings, "hosted_free"):
+        if await active_cooldown(conn, cooldown_scope("hosted_free", route)) is None:
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class BYOKAttempt:
     pool: object
@@ -147,7 +176,7 @@ def dispatch_targets(pool, run_id, owner, binding: RunInference):
             if index == 0:
                 return ()
             continue
-        secondary = binding.mode == "hosted_free" and index == 1 and not override
+        secondary = binding.mode == "hosted_free" and not override and (index == 1 or binding.secondary_only)
         if secondary and not _fallback_allowed(route):
             continue
         targets.append(DispatchTarget(
