@@ -244,7 +244,7 @@ def test_verified_zero_still_reserves_shared_provider_capacity():
     asyncio.run(scenario())
 
 
-def test_funding_ledgers_and_vault_stay_separate_on_real_database(monkeypatch):
+def test_funding_ledgers_and_credential_handoff_on_real_database(monkeypatch):
     url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
     if not url:
         pytest.skip("A disposable legible_test database is required")
@@ -255,6 +255,7 @@ def test_funding_ledgers_and_vault_stay_separate_on_real_database(monkeypatch):
         workspace, actor, outsider = (str(uuid4()) for _ in range(3))
         key = Ed25519PrivateKey.generate()
         settings = Settings(
+            database_url=url,
             runtime_token_public_key=_b64(key.public_key().public_bytes_raw()),
             byok_enabled=True, byok_daily_limit=2, byok_keyring={"v1": "ab" * 32},
             provider_routes=[fixture_route(), fixture_route("groq", "fixture-groq")],
@@ -268,9 +269,16 @@ def test_funding_ledgers_and_vault_stay_separate_on_real_database(monkeypatch):
             monkeypatch.setattr(module, "get_settings", lambda: settings)
         client_class = httpx.AsyncClient
         calls = []
+        blocked_method = None
+        dispatch_entered, allow_headers = asyncio.Event(), asyncio.Event()
         switches = await pool.fetchrow("SELECT accepting,billing_safe FROM runtime.admission_control")
 
         async def provider(request):
+            if request.method == blocked_method:
+                dispatch_entered.set()
+                await allow_headers.wait()
+            if request.method == "GET":
+                return httpx.Response(200)
             calls.append((request.url.host, request.headers["Authorization"]))
             model = json.loads(request.content)["model"]
             return httpx.Response(200, json={
@@ -332,6 +340,28 @@ def test_funding_ledgers_and_vault_stay_separate_on_real_database(monkeypatch):
                     """SELECT tariff,reserved_microusd,settled_microusd FROM runtime.hosted_model_attempts
                        WHERE workspace_id=$1::uuid""", workspace,
                 )) == ("verified_zero", 0, 0)
+                other = await client.post("/provider-connections", headers=signed("providers:save", provider="groq"),
+                                          json={"api_key": CANARY})
+                assert other.status_code == 200
+                blocked_method = "GET"
+                metadata = asyncio.create_task(client.post(
+                    f"/provider-connections/{connection}/test",
+                    headers=signed("providers:test", connection=connection),
+                ))
+                try:
+                    await asyncio.wait_for(dispatch_entered.wait(), 3)
+                    busy = await client.post("/provider-connections", headers=signed("providers:save", provider="openai"),
+                                             json={"api_key": "fixture-replacement"})
+                    assert busy.status_code == 409 and busy.json() == {"code": "connection_busy"}
+                    unrelated = other.json()["id"]
+                    assert (await client.delete(f"/provider-connections/{unrelated}", headers=signed(
+                        "providers:revoke", connection=unrelated,
+                    ))).status_code == 200
+                finally:
+                    allow_headers.set()
+                    assert (await metadata).json() == {"status": "connected"}
+                    allow_headers.clear()
+                    dispatch_entered.clear()
                 # Hosted-only pause must not disallow the second BYOK admission,
                 # and revocation must still be enforced after an approval restart.
                 await pool.execute("UPDATE runtime.admission_control SET billing_safe=false")
@@ -353,9 +383,19 @@ def test_funding_ledgers_and_vault_stay_separate_on_real_database(monkeypatch):
                 }
                 pending_id = None
                 async with main.lifespan(main.app):
+                    blocked_method = "POST"
                     second = await client.post("/runs", headers=signed(), json=guarded)
                     assert second.status_code == 201, second.text
                     paused = second.json()["run_id"]
+                    try:
+                        await asyncio.wait_for(dispatch_entered.wait(), 3)
+                        busy = await client.delete(f"/provider-connections/{connection}", headers=signed(
+                            "providers:revoke", connection=connection,
+                        ))
+                        assert busy.status_code == 409 and busy.json() == {"code": "connection_busy"}
+                    finally:
+                        blocked_method = None
+                        allow_headers.set()
                     async with asyncio.timeout(5):
                         while not pending_id:
                             pending_id = await pool.fetchval(

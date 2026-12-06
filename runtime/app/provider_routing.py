@@ -1,5 +1,6 @@
 """Pin admitted selections and revalidate eligibility and key generation at dispatch."""
 
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from uuid import UUID, uuid4
@@ -9,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .config import get_settings
 from .hosted_budget import reserve_attempt
 from .model_requests import DispatchTarget, ProviderUnavailable
-from .provider_connections import CredentialScope, active_connection, decrypt_key
+from .provider_connections import CredentialScope, active_connection, credential_handoff
 from .providers import Funding, Provider, Route, adapter_for, approved_routes
 
 
@@ -105,6 +106,12 @@ class BYOKAttempt:
     id: UUID
     input_ceiling: int
     output_ceiling: int
+    scope: CredentialScope
+
+    async def mark_unsent(self):
+        await self.pool.execute(
+            "UPDATE runtime.byok_model_attempts SET outcome='not_dispatched' WHERE id=$1", self.id,
+        )
 
     async def settle(self, usage):
         if not isinstance(usage, dict):
@@ -144,8 +151,33 @@ def dispatch_targets(pool, run_id, owner, binding: RunInference):
         targets.append(DispatchTarget(
             route.model_id, adapter_for(route), route.max_input_tokens, route.max_output_tokens,
             _authority(pool, run_id, owner, binding, route, secondary=secondary), override=override,
+            handoff=_byok_handoff(run_id, owner) if binding.mode == "byok" else None,
         ))
     return tuple(targets)
+
+
+_OWNED_RUN = """SELECT workspace_id,user_id FROM runtime.runs WHERE id=$1 AND worker_id=$2
+                AND lease_until>clock_timestamp() AND status='running'"""
+
+
+def _byok_handoff(run_id, owner):
+    @asynccontextmanager
+    async def handoff(attempt):
+        async def check(conn):
+            if not await conn.fetchrow(_OWNED_RUN, run_id, owner):
+                raise ProviderUnavailable("The run no longer owns permission to call the model.")
+
+        started = False
+        try:
+            async with credential_handoff(get_settings(), attempt.scope, check) as secret:
+                started = True
+                yield secret
+        except ProviderUnavailable:
+            if not started:
+                await attempt.mark_unsent()
+            raise
+
+    return handoff
 
 
 def _authority(pool, run_id, owner, binding, route, *, secondary=False):
@@ -163,18 +195,14 @@ def _authority(pool, run_id, owner, binding, route, *, secondary=False):
             raise ProviderUnavailable("The pinned BYOK connection is unavailable.")
         async with pool.acquire() as conn:
             async with conn.transaction():
-                run = await conn.fetchrow(
-                    """SELECT workspace_id,user_id FROM runtime.runs WHERE id=$1 AND worker_id=$2
-                       AND lease_until>clock_timestamp() AND status='running' FOR UPDATE""", run_id, owner,
-                )
+                run = await conn.fetchrow(_OWNED_RUN + " FOR UPDATE", run_id, owner)
                 if run is None:
                     raise ProviderUnavailable("The run no longer owns permission to call the model.")
                 ws, actor = str(run["workspace_id"]), str(run["user_id"])
-                row = await active_connection(conn, ws, actor, binding.connection, route.provider_id, binding.generation)
+                await active_connection(conn, ws, actor, binding.connection, route.provider_id, binding.generation)
                 if await conn.fetchval("SELECT count(*) FROM runtime.byok_model_attempts WHERE run_id=$1", run_id) >= 64:
                     raise ProviderUnavailable("This run reached its BYOK model-call limit.")
                 scope = CredentialScope(ws, actor, route.provider_id, str(binding.connection), binding.generation)
-                secret = decrypt_key(settings, scope, row)
                 attempt = uuid4()
                 await conn.execute(
                     """INSERT INTO runtime.byok_model_attempts (id,run_id,provider_id,model_id,revision,reserved_tokens)
@@ -182,5 +210,5 @@ def _authority(pool, run_id, owner, binding, route, *, secondary=False):
                     attempt, run_id, route.provider_id, route.model_id, route.revision,
                     route.max_input_tokens + route.max_output_tokens,
                 )
-        return secret, BYOKAttempt(pool, attempt, route.max_input_tokens, route.max_output_tokens)
+        return None, BYOKAttempt(pool, attempt, route.max_input_tokens, route.max_output_tokens, scope)
     return authorize

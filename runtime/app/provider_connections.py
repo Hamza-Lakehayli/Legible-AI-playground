@@ -1,11 +1,14 @@
 """Workspace-owned AES-GCM credential vault and bounded metadata-only tests."""
 
+import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import os
 from uuid import UUID, uuid4
 
+import asyncpg
 import httpx
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -20,6 +23,7 @@ from .providers import CHECK_PATHS, ENDPOINTS, approved_routes
 router = APIRouter()
 VAULT_LOCK = 0x4C454749424C4512
 _METADATA = "id,provider_id,generation,state,created_at,rotated_at,checked_at,check_status"
+_active_handoffs = 0
 
 
 @dataclass(frozen=True)
@@ -71,6 +75,29 @@ async def active_connection(conn, ws, actor, connection, provider=None, generati
     ):
         raise ProviderUnavailable("Connection is missing, replaced or revoked. Reconnect and start a new run.")
     return row
+
+
+@asynccontextmanager
+async def credential_handoff(settings, scope, check=None):
+    # A slow upstream must not consume the normal runtime pool used for leases,
+    # approvals, or credential mutations. Admission bounds these extra sockets.
+    global _active_handoffs
+    if not settings.database_url or _active_handoffs >= settings.max_active_runs:
+        raise ProviderUnavailable("Provider credential handoff is temporarily unavailable.")
+    _active_handoffs += 1
+    conn = None
+    try:
+        conn = await asyncpg.connect(settings.database_url, timeout=5)
+        async with conn.transaction():
+            row = await active_connection(conn, scope.workspace, scope.owner, UUID(scope.connection),
+                                          scope.provider, scope.generation)
+            if check is not None:
+                await check(conn)
+            yield decrypt_key(settings, scope, row)
+    finally:
+        if conn is not None:
+            conn.terminate()
+        _active_handoffs -= 1
 
 
 def public_connection(row):
@@ -142,7 +169,7 @@ async def connect_provider(request: Request):
                 await _consume_grant(conn, claims)
                 previous = await conn.fetchrow(
                     """SELECT id,generation,owner_id FROM runtime.provider_connections
-                       WHERE workspace_id=$1::uuid AND provider_id=$2 AND state='active' FOR UPDATE""",
+                       WHERE workspace_id=$1::uuid AND provider_id=$2 AND state='active' FOR UPDATE NOWAIT""",
                     claims["ws"], provider,
                 )
                 if previous and str(previous["owner_id"]) != claims["sub"]:
@@ -164,6 +191,8 @@ async def connect_provider(request: Request):
         return _reply(public_connection(row))
     except ProviderUnavailable:
         return _reply({"code": "credential_store_unavailable"}, 503)
+    except asyncpg.LockNotAvailableError:
+        return _reply({"code": "connection_busy"}, 409)
 
 
 @router.delete("/provider-connections/{connection}")
@@ -172,17 +201,23 @@ async def revoke_provider(connection: UUID, request: Request):
     claims = _claims_from_request(request, purpose="providers:revoke")
     if claims.get("connection") != str(connection):
         return _reply({"code": "connection_missing"}, 404)
-    async with (await _require_pool()).acquire() as conn:
-        async with conn.transaction():
-            await _consume_grant(conn, claims)
-            row = await conn.fetchrow(
-                """UPDATE runtime.provider_connections SET state='revoked', generation=generation+1,
-                       ciphertext=NULL, nonce=NULL, key_version=NULL
-                   WHERE id=$1 AND workspace_id=$2::uuid AND owner_id=$3::uuid AND state='active' RETURNING id""",
-                connection, claims["ws"], claims["sub"],
-            )
-            if row:
-                await _audit(conn, connection, claims, "revoke", "revoked")
+    try:
+        async with (await _require_pool()).acquire() as conn:
+            async with conn.transaction():
+                await _consume_grant(conn, claims)
+                owned = await conn.fetchval(
+                    """SELECT id FROM runtime.provider_connections
+                       WHERE id=$1 AND workspace_id=$2::uuid AND owner_id=$3::uuid AND state='active'
+                       FOR UPDATE NOWAIT""", connection, claims["ws"], claims["sub"],
+                )
+                if owned:
+                    await conn.execute(
+                        """UPDATE runtime.provider_connections SET state='revoked', generation=generation+1,
+                                  ciphertext=NULL, nonce=NULL, key_version=NULL WHERE id=$1""", owned,
+                    )
+                    await _audit(conn, connection, claims, "revoke", "revoked")
+    except asyncpg.LockNotAvailableError:
+        return _reply({"code": "connection_busy"}, 409)
     return _reply({"status": "disconnected"})
 
 
@@ -203,21 +238,24 @@ async def test_provider_connection(connection: UUID, request: Request):
                 if not settings.byok_enabled or not any(r.provider_id == provider for r in approved_routes(settings, "byok")):
                     return _reply({"code": "provider_unavailable"}, 503)
                 scope = CredentialScope(claims["ws"], claims["sub"], provider, str(connection), generation)
-                secret = decrypt_key(settings, scope, row)
     except ProviderUnavailable:
         return _reply({"code": "connection_unavailable"}, 404)
     status = "unavailable"
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=5) as client:
-            async with client.stream("GET", ENDPOINTS[provider] + CHECK_PATHS[provider],
-                                     headers={"Authorization": f"Bearer {secret}"}, follow_redirects=False) as reply:
-                if reply.is_success:
-                    status = "connected"
-                elif reply.status_code in (401, 403):
-                    status = "invalid"
-                elif reply.status_code == 429:
-                    status = "rate_limited"
-    except httpx.RequestError:
+        async with asyncio.timeout(5):
+            async with httpx.AsyncClient(trust_env=False, timeout=5) as client:
+                async with credential_handoff(settings, scope) as secret:
+                    async with client.stream("GET", ENDPOINTS[provider] + CHECK_PATHS[provider],
+                                             headers={"Authorization": f"Bearer {secret}"}, follow_redirects=False) as reply:
+                        if reply.is_success:
+                            status = "connected"
+                        elif reply.status_code in (401, 403):
+                            status = "invalid"
+                        elif reply.status_code == 429:
+                            status = "rate_limited"
+    except ProviderUnavailable:
+        return _reply({"code": "connection_unavailable"}, 409)
+    except (httpx.RequestError, TimeoutError):
         pass
     async with pool.acquire() as conn:
         async with conn.transaction():
