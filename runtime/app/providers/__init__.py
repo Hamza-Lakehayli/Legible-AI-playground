@@ -72,6 +72,7 @@ class Route(BaseModel):
     serving_name: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_. -]{1,80}$")
     priority: int = Field(default=100, ge=0, le=1000)
     tariff: Literal["unknown", "verified_zero", "verified_paid"] = "unknown"
+    allow_paid_fallback: bool = False
     no_billable_overflow: bool = False
     quota_scope: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_.-]{1,64}$")
     requests_per_minute: int = Field(default=0, ge=0, le=1_000_000)

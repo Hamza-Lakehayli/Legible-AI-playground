@@ -62,12 +62,14 @@ def funding_authorized(claims: dict, mode: Funding) -> bool:
             and mode in modes)
 
 
+def _fallback_allowed(route: Route) -> bool:
+    return route.tariff == "verified_zero" or route.allow_paid_fallback
+
+
 async def pin_selection(conn, settings, claims, mode: Funding, selection, *, tools: bool, overrides=()):
     if mode == "byok" and not getattr(settings, "byok_enabled", False):
         raise ProviderUnavailable("BYOK is unavailable for this workspace.")
     available = [r for r in approved_routes(settings, mode) if r.supports_tools or not tools]
-    if mode == "hosted_free":
-        available = [r for r in available if settings.hosted_provider_keys.get(r.provider_id)]
     if selection and (selection.provider_id is None or selection.model_id is None):
         raise ProviderUnavailable("Choose a provider and a supported model.")
     permitted = {route.key: route for route in available}
@@ -91,7 +93,9 @@ async def pin_selection(conn, settings, claims, mode: Funding, selection, *, too
         raise ProviderUnavailable("Legible-funded runs do not accept a user connection.")
     # Hosted Auto can change between stateless compatible Wave A chat routes.
     # Explicit selection and BYOK always pin just one route.
-    return RunInference(mode=mode, routes=[PinnedRoute.from_route(r) for r in available[:1 if selection else 2]],
+    secondary = None if selection else next((r for r in available[1:] if _fallback_allowed(r)), None)
+    routes = [available[0]] + ([secondary] if secondary else [])
+    return RunInference(mode=mode, routes=[PinnedRoute.from_route(r) for r in routes],
                         overrides=extra)
 
 
@@ -134,17 +138,20 @@ def dispatch_targets(pool, run_id, owner, binding: RunInference):
             if index == 0:
                 return ()
             continue
+        secondary = binding.mode == "hosted_free" and index == 1 and not override
+        if secondary and not _fallback_allowed(route):
+            continue
         targets.append(DispatchTarget(
             route.model_id, adapter_for(route), route.max_input_tokens, route.max_output_tokens,
-            _authority(pool, run_id, owner, binding, route), override=override,
+            _authority(pool, run_id, owner, binding, route, secondary=secondary), override=override,
         ))
     return tuple(targets)
 
 
-def _authority(pool, run_id, owner, binding, route):
+def _authority(pool, run_id, owner, binding, route, *, secondary=False):
     async def authorize(max_tokens):
         settings = get_settings()
-        if route not in approved_routes(settings, binding.mode):
+        if route not in approved_routes(settings, binding.mode) or secondary and not _fallback_allowed(route):
             raise ProviderUnavailable("The pinned provider route is unavailable.")
         if binding.mode == "hosted_free":
             secret = settings.hosted_provider_keys.get(route.provider_id)

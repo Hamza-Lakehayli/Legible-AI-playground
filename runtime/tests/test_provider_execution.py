@@ -32,7 +32,7 @@ def fixture_route(provider="openai", model="fixture-chat", **overrides):
                 tokens_per_day=1_000_000), **overrides}
 
 
-def test_paid_secondary_requires_independent_approval():
+def test_paid_secondary_requires_independent_approval(monkeypatch):
     settings = Settings(
         provider_routes=[fixture_route("groq", "free", priority=1),
                          fixture_route("openai", "paid", priority=2, tariff="verified_paid")],
@@ -48,7 +48,23 @@ def test_paid_secondary_requires_independent_approval():
 
     assert [route.model_id for route in pin().routes] == ["free"]
     settings.provider_routes[1]["allow_paid_fallback"] = True
-    assert [route.model_id for route in pin().routes] == ["free", "paid"]
+    binding = pin()
+    assert [route.model_id for route in binding.routes] == ["free", "paid"]
+    monkeypatch.setattr(provider_routing, "get_settings", lambda: settings)
+    reservations = []
+
+    async def reserve(*args, route):
+        reservations.append(route.model_id)
+
+    monkeypatch.setattr(provider_routing, "reserve_attempt", reserve)
+    targets = provider_routing.dispatch_targets(None, "fixture", uuid4(), binding)
+    for target in targets:
+        asyncio.run(target.authorize(700))
+    assert reservations == ["free", "paid"]
+    settings.provider_routes[1]["allow_paid_fallback"] = False
+    assert [t.model for t in provider_routing.dispatch_targets(None, "fixture", uuid4(), binding)] == ["free"]
+    with pytest.raises(model_requests.ProviderUnavailable):
+        asyncio.run(targets[1].authorize(700))
 
 
 @pytest.mark.parametrize(("scope", "mode", "status"), [
