@@ -20,23 +20,42 @@ from app.main import app
 
 
 @pytest.mark.parametrize(("claims", "expected"), [
-    ({}, 15),
-    ({"limits": {"runs_per_day": 1}}, 1),
-    ({"limits": {"runs_per_day": 15}}, 15),
-    ({"limits": {"runs_per_day": 60}}, 60),
+    ({}, ("week", 10)),
+    ({"limits": {"runs_per_day": 1}}, ("week", 1)),
+    ({"plan": "free", "limits": {"runs_per_day": 15}}, ("week", 10)),
+    ({"plan": "free", "limits": {"runs_per_week": 10, "history_days": 7}}, ("week", 10)),
+    ({"plan": "pro", "limits": {"runs_per_day": 60}}, ("day", 60)),
 ])
 def test_read_signed_run_limits(claims, expected):
-    assert runs._runs_per_day(claims) == expected
+    assert runs._run_quota(claims) == expected
 
 
 @pytest.mark.parametrize("limits", [
     None, {}, [], {"runs_per_day": True}, {"runs_per_day": "15"},
-    {"runs_per_day": 15.0}, {"runs_per_day": 0}, {"runs_per_day": 61},
+    {"runs_per_day": 15.0}, {"runs_per_day": 0}, {"runs_per_day": 60},
+    {"runs_per_week": 10, "runs_per_day": 15}, {"runs_per_week": True}, {"runs_per_week": 11},
 ])
 def test_reject_malformed_signed_run_limits(limits):
     with pytest.raises(HTTPException) as error:
-        runs._runs_per_day({"limits": limits})
+        runs._run_quota({"limits": limits})
     assert error.value.status_code == 403
+
+
+@pytest.mark.parametrize("claims", [
+    {"plan": "enterprise"}, {"plan": "pro"}, {"plan": "pro", "limits": {"runs_per_week": 10}},
+    {"plan": "pro", "limits": {"runs_per_day": 60, "runs_per_week": 10}},
+])
+def test_quota_requires_a_consistent_plan(claims):
+    with pytest.raises(HTTPException, match="invalid run limits"):
+        runs._run_quota(claims)
+
+
+def test_weekly_window_resets_on_monday_even_across_years():
+    sunday = datetime(2023, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+    monday = sunday + timedelta(seconds=1)
+    assert runs._usage_window(sunday, "week") == (sunday.date(), sunday.date() - timedelta(days=6), monday)
+    assert runs._usage_window(monday, "week") == (monday.date(), monday.date(), monday + timedelta(days=7))
+    assert runs._usage_window(sunday, "day") == (sunday.date(), sunday.date(), monday)
 
 
 @pytest.mark.parametrize(("path", "chunks", "declared", "expected"), [
@@ -99,7 +118,10 @@ class _Connection:
             return
         if sql.startswith("SELECT pg_advisory_xact_lock"):
             return
-        if sql.startswith("INSERT INTO runtime.runs"):
+        if sql.startswith("INSERT INTO runtime.usage_daily"):
+            workspace, day = args
+            self.usage[(workspace, day)] = self.usage.get((workspace, day), 0) + 1
+        elif sql.startswith("INSERT INTO runtime.runs"):
             run_id, workspace_id, user_id, demo, model, owner, guardrail_policy = args
             self.runs[run_id] = {
                 "workspace_id": workspace_id,
@@ -180,13 +202,11 @@ class _Connection:
             approval_id, run_id, workspace_id, tool, arguments, risk, expires_in = args
             await self.execute("INSERT INTO runtime.approvals", approval_id, run_id, workspace_id, tool, arguments, expires_in)
             return self.approvals[approval_id]["expires_at"]
-        if sql.startswith("INSERT INTO runtime.usage_daily"):
-            workspace, day, limit = args
-            count = self.usage.get((workspace, day), 0)
-            if count < limit:
-                self.usage[(workspace, day)] = count + 1
-                return count + 1
-            return None
+        if sql == "SELECT clock_timestamp()":
+            return datetime.now(timezone.utc)
+        if "sum(runs)" in sql:
+            workspace, first, today = args
+            return sum(count for (scope, day), count in self.usage.items() if scope == workspace and first <= day <= today)
         if sql.startswith("SELECT worker_id ="):
             run_id, owner = args
             return self.runs[run_id].get("worker_id") == owner
@@ -231,8 +251,6 @@ class _Connection:
             run = self.runs.get(args[0])
             return {"status": run["status"], "worker_id": run.get("worker_id"),
                     "guardrail_policy": run.get("guardrail_policy")} if run else None
-        if sql.startswith("SELECT utc_now::date"):
-            return {"day": datetime.now(timezone.utc).date(), "retry_after": 5}
         if sql.startswith("INSERT INTO runtime.run_events"):
             run_id, seq, event_type, payload = args
             event = {

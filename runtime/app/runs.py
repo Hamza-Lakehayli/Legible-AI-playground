@@ -8,6 +8,7 @@ import math
 import re
 import time
 from collections.abc import AsyncIterator
+from datetime import date, datetime, time as wall_time, timedelta, timezone
 from functools import partial
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -170,14 +171,46 @@ def _claims_from_request(
     return claims
 
 
-def _runs_per_day(claims: dict) -> int:
+FREE_RUNS_PER_WEEK = 10
+PRO_RUNS_PER_DAY = 60
+
+
+def _run_quota(claims: dict) -> tuple[Literal["week", "day"], int]:
+    plan = claims.get("plan", "free")
+    error = HTTPException(status.HTTP_403_FORBIDDEN, "invalid run limits")
     if "limits" not in claims:
-        return 15
+        if plan == "free":
+            return "week", FREE_RUNS_PER_WEEK
+        raise error
     limits = claims["limits"]
-    value = limits.get("runs_per_day") if isinstance(limits, dict) else None
-    if type(value) is not int or not 1 <= value <= 60:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "invalid run limits")
-    return value
+    if not isinstance(limits, dict):
+        raise error
+    if plan == "pro" and "runs_per_week" not in limits:
+        value = limits.get("runs_per_day")
+        if type(value) is int and value == PRO_RUNS_PER_DAY:
+            return "day", value
+    if plan == "free":
+        if "runs_per_week" in limits:
+            value = limits["runs_per_week"]
+            if "runs_per_day" not in limits and type(value) is int and value == FREE_RUNS_PER_WEEK:
+                return "week", value
+        else:
+            # Retire the daily Free allowance without waiting for old tokens to expire.
+            value = limits.get("runs_per_day")
+            if type(value) is int and 1 <= value <= 15:
+                return "week", min(value, FREE_RUNS_PER_WEEK)
+    raise error
+
+
+def _usage_window(now: datetime, period: Literal["week", "day"]) -> tuple[date, date, datetime]:
+    today = now.astimezone(timezone.utc).date()
+    if period == "week":
+        first = today - timedelta(days=today.weekday())
+        reset = first + timedelta(days=7)
+    else:
+        first = today
+        reset = today + timedelta(days=1)
+    return today, first, datetime.combine(reset, wall_time(), timezone.utc)
 
 
 async def _insert_event(conn: Any, run_id: str, event_type: str, payload: dict) -> dict:
@@ -242,27 +275,29 @@ async def _write_findings(conn, run_id, guardrails=None):
 
 
 async def _reserve_admission(
-    conn: Any, workspace_id: str, limit: int, capacity: int, workspace_capacity: int,
+    conn: Any, workspace_id: str, quota: tuple[Literal["week", "day"], int],
+    capacity: int, workspace_capacity: int,
 ) -> None:
-    today = await conn.fetchrow(
-        """SELECT utc_now::date AS day,
-                  ceil(extract(epoch FROM utc_now::date + interval '1 day' - utc_now))::integer
-                      AS retry_after
-           FROM (SELECT clock_timestamp() AT TIME ZONE 'UTC' AS utc_now) AS clock"""
+    # Admission serializes the period read and daily ledger increment.
+    period, limit = quota
+    now = await conn.fetchval("SELECT clock_timestamp()")
+    today, first, reset = _usage_window(now, period)
+    used = await conn.fetchval(
+        """SELECT coalesce(sum(runs), 0) FROM runtime.usage_daily
+           WHERE workspace_id=$1::uuid AND day BETWEEN $2 AND $3""",
+        workspace_id, first, today,
     )
-    reserved = await conn.fetchval(
+    if used >= limit:
+        retry_after = max(1, math.ceil((reset - now).total_seconds()))
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, {
+            "code": "run_quota", "period": period, "limit": limit, "resets_at": reset.isoformat(),
+        }, headers={"Retry-After": str(retry_after)})
+    await conn.execute(
         """INSERT INTO runtime.usage_daily (workspace_id, day, runs)
            VALUES ($1::uuid, $2, 1)
-           ON CONFLICT (workspace_id, day) DO UPDATE SET runs = usage_daily.runs + 1
-           WHERE usage_daily.runs < $3
-           RETURNING runs""",
-        workspace_id, today["day"], limit,
+           ON CONFLICT (workspace_id, day) DO UPDATE SET runs = usage_daily.runs + 1""",
+        workspace_id, today,
     )
-    if reserved is None:
-        raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS, "Daily workspace run limit reached",
-            headers={"Retry-After": str(today["retry_after"])},
-        )
     active = await conn.fetchval(
         "SELECT count(*) FROM runtime.runs WHERE status IN ('queued', 'running', 'waiting')"
     )
@@ -791,7 +826,7 @@ async def _run_builder_worker(
 @router.post("/runs", status_code=status.HTTP_201_CREATED, openapi_extra=_body_schema(StartRunBody))
 async def start_run(request: Request) -> dict:
     claims = _claims_from_request(request, expected_demo="governed-agent")
-    daily_limit = _runs_per_day(claims)
+    quota = _run_quota(claims)
     try:
         body = StartRunBody.model_validate(await _read_bounded_json(request, 512 * 1024))
     except (ValueError, RecursionError) as exc:
@@ -848,7 +883,7 @@ async def start_run(request: Request) -> dict:
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
             await _reserve_admission(
-                conn, claims["ws"], daily_limit, settings.max_active_runs, settings.max_active_runs_per_workspace,
+                conn, claims["ws"], quota, settings.max_active_runs, settings.max_active_runs_per_workspace,
             )
             await conn.execute(
                 f"""INSERT INTO runtime.runs

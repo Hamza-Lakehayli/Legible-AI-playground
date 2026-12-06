@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -80,7 +81,7 @@ def test_policy_is_purpose_limited_and_pinned_on_admission(monkeypatch):
 
 
 @pytest.mark.parametrize("case", [
-    "quota", "capacity", "rollback", "request-id", "workspace", "pilot-shared", "pilot-split",
+    "quota", "weekly", "pro-daily", "capacity", "rollback", "request-id", "workspace", "pilot-shared", "pilot-split",
 ])
 def test_run_admission_transactions(monkeypatch, case):
     url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
@@ -95,16 +96,20 @@ def test_run_admission_transactions(monkeypatch, case):
         user = uuid4()
         pilot = case in {"pilot-shared", "pilot-split"}
         cap = 3 if pilot else 2 if case == "capacity" else 8
-        limit = 2 if case == "quota" else 60
+        limit = 2 if case == "quota" else 15
         dispatched = []
 
         async def worker(run_id, task_input, *, owner):
             dispatched.append(run_id)
 
         def claims(request, expected_demo=None):
+            plan = request.headers.get("fixture-plan", "pro" if case == "pro-daily" else "free")
+            limits = {"runs_per_day": 60} if plan == "pro" else (
+                {"runs_per_day": limit} if case == "quota" else {"runs_per_week": 10}
+            )
             return {
                 "ws": request.headers["fixture-workspace"], "sub": request.headers.get("fixture-user", str(user)),
-                "demo": "governed-agent", "limits": {"runs_per_day": limit},
+                "demo": "governed-agent", "plan": plan, "limits": limits,
             }
 
         monkeypatch.setattr(runs, "_claims_from_request", claims)
@@ -118,9 +123,12 @@ def test_run_admission_transactions(monkeypatch, case):
                 transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
                 base_url="http://runtime",
             ) as client:
-                async def start(workspace, *, actor=user, **fields):
+                async def start(workspace, *, actor=user, plan=None, **fields):
+                    headers = {"fixture-workspace": str(workspace), "fixture-user": str(actor)}
+                    if plan:
+                        headers["fixture-plan"] = plan
                     return await client.post("/runs", json={"input": "fixture", **fields},
-                                             headers={"fixture-workspace": str(workspace), "fixture-user": str(actor)})
+                                             headers=headers)
 
                 async def counts():
                     return (
@@ -188,6 +196,38 @@ def test_run_admission_transactions(monkeypatch, case):
                     await pool.execute("UPDATE runtime.runs SET status = 'completed' WHERE id = $1", waiting)
                     assert (await start(targets[3], request_id=overflow_id)).status_code == 201
                     assert await counts() == (4, 4)
+                    return
+
+                if case in {"weekly", "pro-daily"}:
+                    ws = workspaces[0]
+                    period = "week" if case == "weekly" else "day"
+                    now = await pool.fetchval("SELECT clock_timestamp()")
+                    today, first, reset = runs._usage_window(now, period)
+                    previous_period = first - timedelta(days=1)
+                    await pool.execute(
+                        "INSERT INTO runtime.usage_daily (workspace_id,day,runs) VALUES ($1,$2,60)", ws, previous_period,
+                    )
+                    max_runs = 10 if period == "week" else 60
+                    days = (today - first).days + 1
+                    for offset in range(days):
+                        runs_on_day = 1 if offset < days - 1 else max_runs - days
+                        await pool.execute("INSERT INTO runtime.usage_daily (workspace_id,day,runs) VALUES ($1,$2,$3)",
+                                           ws, first + timedelta(days=offset), runs_on_day)
+                    ids = [str(uuid4()), str(uuid4())]
+                    responses = await asyncio.gather(*(start(ws, request_id=rid) for rid in ids))
+                    assert sorted(response.status_code for response in responses) == [201, 429]
+                    winner = next(i for i, response in enumerate(responses) if response.status_code == 201)
+                    rejected = responses[1 - winner]
+                    assert rejected.json()["detail"] == {
+                        "code": "run_quota", "period": period, "limit": max_runs, "resets_at": reset.isoformat(),
+                    }
+                    assert 0 < int(rejected.headers["Retry-After"]) <= (604800 if period == "week" else 86400)
+                    assert (await start(ws, request_id=ids[winner])).json() == responses[winner].json()
+                    if period == "day":
+                        downgrade = await start(ws, plan="free")
+                        assert downgrade.status_code == 429 and downgrade.json()["detail"]["period"] == "week"
+                    assert (await start(workspaces[1])).status_code == 201
+                    assert await counts() == (2, 60 + max_runs + 1)
                     return
 
                 if case == "workspace":
