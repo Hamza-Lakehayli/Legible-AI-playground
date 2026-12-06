@@ -42,3 +42,7 @@ Application/test revision: `21a1260b32d34abda6958f04a3caff4548c9d27e`. Evidence-
 | Paid Developer pilot | **No-go pending demand and settlement** | Founder: observe five initial developers, obtain two independent concrete requests to pay, and approve a scoped feature plan for two design partners. Obtain merchant and payout approval for Paddle or confirm invoicing and bank transfer for a separately authorized B2B pilot. No payment integration or manual grant workflow was added. |
 
 After clearance, record the named operators, exact artifact IDs, rollback pair and escalation channel before scheduling a window. The broader business measurements and conditional pilot slice remain in the [revised plan](../plans/legible-v1-finalization.md). No deployment, external outreach, payment or model-provider charges were made.
+
+## Weekly quota follow-up baseline
+
+Base `0f61bae`: both migration sets were current in disposable PostgreSQL, with 139 runtime and 119 web tests passing. The previously recorded dates and quotas above refer to that base.
