@@ -4,7 +4,8 @@ import { eq } from "drizzle-orm";
 import { getDb } from "@/lib/db";
 import { env } from "@/lib/env";
 import { runs as runtimeRuns } from "@/lib/db/runtime-read";
-import { users, workspaces } from "@/lib/db/schema";
+import { subscriptions, users, workspaces } from "@/lib/db/schema";
+import { getEntitlements } from "@/lib/entitlements";
 import { getRun, listRuns } from "@/lib/data/runs";
 
 /**
@@ -94,5 +95,34 @@ describe("tenant isolation", () => {
 
     const runsA = await listRuns(workspaceAId, 50);
     expect(runsA.map((r) => r.id)).toContain(runId);
+  });
+
+  it("requires an unambiguous verified subscription with a current paid term", async () => {
+    const term = new Date(Date.now() + 60_000);
+    const [subscription] = await db.insert(subscriptions).values({
+      workspaceId: workspaceAId, plan: "pro", status: "active", currentPeriodEnd: term,
+    }).returning();
+    const update = (values: Partial<typeof subscriptions.$inferInsert>) =>
+      db.update(subscriptions).set(values).where(eq(subscriptions.id, subscription.id));
+    async function expectCapabilities(enabled: boolean) {
+      expect(await getEntitlements(workspaceAId)).toMatchObject({
+        canRevealWorkflowSource: enabled, canManageGuardrails: enabled,
+      });
+    }
+    await expectCapabilities(false);
+    await update({ verifiedLiveBilling: true });
+    await expectCapabilities(true);
+    expect((await getEntitlements(workspaceBId)).canRevealWorkflowSource).toBe(false);
+    await update({ cancelAtPeriodEnd: true });
+    await expectCapabilities(true);
+    for (const status of ["past_due", "canceled", "unknown"]) {
+      await update({ status });
+      await expectCapabilities(false);
+    }
+    await update({ status: "active", currentPeriodEnd: new Date(0) });
+    await expectCapabilities(false);
+    await update({ currentPeriodEnd: term });
+    await db.insert(subscriptions).values({ workspaceId: workspaceAId });
+    await expectCapabilities(false);
   });
 });

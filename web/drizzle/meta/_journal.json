@@ -22,6 +22,13 @@
       "when": 1796127163979,
       "tag": "0002_ordinary_sumo",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796563557705,
+      "tag": "0003_verified_live_billing",
+      "breakpoints": true
     }
   ]
 }

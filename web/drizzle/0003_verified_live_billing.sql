@@ -1,0 +1,1 @@
+ALTER TABLE "web"."subscriptions" ADD COLUMN "verified_live_billing" boolean DEFAULT false NOT NULL;

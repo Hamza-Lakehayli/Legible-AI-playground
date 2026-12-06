@@ -14,6 +14,8 @@ export type Entitlements = {
   runsPerDay: number;
   historyDays: number;
   priorityQueue: boolean;
+  canRevealWorkflowSource: boolean;
+  canManageGuardrails: boolean;
 };
 
 export const FREE_RUNS_PER_DAY = 15;
@@ -24,6 +26,8 @@ const FREE: Entitlements = {
   runsPerDay: FREE_RUNS_PER_DAY,
   historyDays: 7,
   priorityQueue: false,
+  canRevealWorkflowSource: false,
+  canManageGuardrails: false,
 };
 
 const PRO: Entitlements = {
@@ -32,6 +36,8 @@ const PRO: Entitlements = {
   runsPerDay: 60,
   historyDays: 90,
   priorityQueue: true,
+  canRevealWorkflowSource: false,
+  canManageGuardrails: false,
 };
 
 export async function getEntitlements(
@@ -40,16 +46,18 @@ export async function getEntitlements(
   const db = getDb();
   if (!db) return FREE;
 
-  const [sub] = await db
+  const [sub, conflict] = await db
     .select()
     .from(subscriptions)
     .where(eq(subscriptions.workspaceId, workspaceId))
-    .limit(1);
+    .limit(2);
 
   // Only a healthy Polar subscription upgrades the workspace; past_due,
   // canceled and unknown states all fall back to Free (spec).
   if (sub?.plan === "pro" && sub.status === "active") {
-    return { ...PRO, status: sub.status };
+    const verified = !conflict && sub.verifiedLiveBilling &&
+      sub.currentPeriodEnd !== null && sub.currentPeriodEnd.getTime() > Date.now();
+    return { ...PRO, status: sub.status, canRevealWorkflowSource: verified, canManageGuardrails: verified };
   }
 
   return FREE;

@@ -57,6 +57,7 @@ export const subscriptions = web.table("subscriptions", {
   plan: text("plan").notNull().default("free"),
   status: text("status").notNull().default("inactive"),
   currentPeriodEnd: timestamp("current_period_end", { withTimezone: true }),
+  verifiedLiveBilling: boolean("verified_live_billing").notNull().default(false),
   cancelAtPeriodEnd: boolean("cancel_at_period_end").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
