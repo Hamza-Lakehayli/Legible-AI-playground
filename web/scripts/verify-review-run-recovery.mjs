@@ -22,7 +22,7 @@ async function verifyReviewRunRecovery(current) {
   let finishSavedRun = false;
   let releaseHealth;
   const healthGate = new Promise((resolve) => { releaseHealth = resolve; });
-  await page.route(`${baseUrl}/healthz`, async (route) => {
+  await page.route("**/healthz", async (route) => {
     await healthGate;
     return route.fulfill({ json: { ok: true } });
   });
