@@ -133,21 +133,43 @@ def test_paid_secondary_requires_independent_approval(monkeypatch):
     binding = pin()
     assert [route.model_id for route in binding.routes] == ["free", "paid"]
     monkeypatch.setattr(provider_routing, "get_settings", lambda: settings)
-    reservations = []
+    reservations, calls = [], []
 
     async def reserve(*args, route):
         reservations.append(route.model_id)
 
     monkeypatch.setattr(provider_routing, "reserve_attempt", reserve)
     monkeypatch.setattr(provider_routing, "active_cooldown", lambda *_: _async_value(None))
+
+    async def provider(request):
+        model = json.loads(request.content)["model"]
+        calls.append(model)
+        if model == "free":
+            return httpx.Response(503)
+        return httpx.Response(200, json={"model": model, "choices": [{"message": {"content": "Fixture"}}]})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(model_requests.httpx, "AsyncClient",
+                        lambda **options: client(transport=httpx.MockTransport(provider), **options))
+
+    def complete(pinned):
+        token = model_requests.inference_targets.set(provider_routing.dispatch_targets(None, "fixture", uuid4(), pinned))
+        try:
+            return asyncio.run(model_requests._request_with_budget({"model": "fixture", "messages": []}))
+        finally:
+            model_requests.inference_targets.reset(token)
+
     targets = provider_routing.dispatch_targets(None, "fixture", uuid4(), binding)
-    for target in targets:
-        asyncio.run(target.authorize(700))
+    assert complete(binding)["_trace"]["model"] == "paid"
     assert reservations == ["free", "paid"]
+    assert calls == ["free", "paid"]
     settings.provider_routes[1]["allow_paid_fallback"] = False
     assert [t.model for t in provider_routing.dispatch_targets(None, "fixture", uuid4(), binding)] == ["free"]
     with pytest.raises(model_requests.ProviderUnavailable):
         asyncio.run(targets[1].authorize(700))
+    with pytest.raises(model_requests.ModelRequestError):
+        complete(binding)
+    assert calls == ["free", "paid", "free"] and reservations == calls
 
 
 def test_rate_limit_holds_dispatch_and_isolates_the_other_account(monkeypatch):

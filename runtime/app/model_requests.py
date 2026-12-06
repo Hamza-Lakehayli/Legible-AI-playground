@@ -251,9 +251,9 @@ async def _request_with_budget(body: ModelRequest, *, extension: float = 0) -> M
                     else:
                         try:
                             result = json.loads(data)
+                            target.adapter.validate_identity(result, model)
                             if reservation is not None and isinstance(result, dict):
                                 await reservation.settle(result.get("usage"))
-                            target.adapter.validate_identity(result, model)
                             choice = result["choices"][0]
                             raw = choice.get("message")
                             if target.adapter.provider != "legacy" and (

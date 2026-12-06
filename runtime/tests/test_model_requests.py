@@ -154,14 +154,14 @@ def test_reasoning_only_reply_uses_fallback(monkeypatch):
     ("openrouter", {"provider": "unexpected"}, {"content": "text"}),
 ])
 def test_terminal_response_never_dispatches_a_fallback(monkeypatch, provider, change, message):
-    calls = []
+    calls, settlements = [], []
 
     async def handler(request):
         model = json.loads(request.content)["model"]
         calls.append(model)
         if model == "secondary":
             return httpx.Response(200, json={"model": model, **_COMPLETION})
-        result = {"model": model, "provider": "Expected", "choices": [{
+        result = {"model": model, "provider": "Expected", "usage": {"prompt_tokens": 5, "completion_tokens": 1}, "choices": [{
             "message": {key: value for key, value in message.items() if key != "finish_reason"},
             "finish_reason": message.get("finish_reason"),
         }], **change}
@@ -171,8 +171,12 @@ def test_terminal_response_never_dispatches_a_fallback(monkeypatch, provider, ch
     monkeypatch.setattr(models.httpx, "AsyncClient",
                         lambda **opts: client(transport=httpx.MockTransport(handler), **opts))
 
+    class Reservation:
+        async def settle(self, usage):
+            settlements.append(usage)
+
     async def authorize(_):
-        return "fixture", None
+        return "fixture", Reservation()
 
     targets = (
         models.DispatchTarget("primary", models.ChatAdapter(provider, "https://fixture.test", "expected", "Expected"),
@@ -186,6 +190,7 @@ def test_terminal_response_never_dispatches_a_fallback(monkeypatch, provider, ch
             run()
         assert calls == ["primary"]
         assert "private refusal" not in str(failure.value)
+        assert len(settlements) == (0 if change else 1)
     finally:
         models.inference_targets.reset(token)
 
