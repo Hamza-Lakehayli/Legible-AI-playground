@@ -106,6 +106,7 @@ describe("tenant isolation", () => {
       db.update(subscriptions).set(values).where(eq(subscriptions.id, subscription.id));
     async function expectCapabilities(enabled: boolean) {
       expect(await getEntitlements(workspaceAId)).toMatchObject({
+        plan: enabled ? "pro" : "free", runsPerDay: enabled ? 60 : 15,
         canRevealWorkflowSource: enabled, canManageGuardrails: enabled,
       });
     }
@@ -123,6 +124,12 @@ describe("tenant isolation", () => {
     await expectCapabilities(false);
     await update({ currentPeriodEnd: term });
     await db.insert(subscriptions).values({ workspaceId: workspaceAId });
+    await expectCapabilities(false);
+    await db.delete(subscriptions).where(eq(subscriptions.workspaceId, workspaceAId));
+    await db.insert(subscriptions).values([
+      { workspaceId: workspaceAId },
+      { workspaceId: workspaceAId, plan: "pro", status: "active", currentPeriodEnd: term, verifiedLiveBilling: true },
+    ]);
     await expectCapabilities(false);
   });
 });
