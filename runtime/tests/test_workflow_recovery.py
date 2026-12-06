@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from app import main, runs
 from app.demos import governed_agent
 from tests.test_builder import _edge, _graph, _node
-from tests.test_runs import _async_value, _auth, _b64, _no_op, _token
+from tests.test_runs import _async_value, _auth, _b64, _no_op, _source_token, _token
 
 
 @pytest.mark.parametrize(("kind", "case"), [
@@ -37,7 +37,8 @@ def test_restart_recovers_workflow_approvals(monkeypatch, kind, case):
         workspace = uuid4()
         key = Ed25519PrivateKey.generate()
         public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-        start_headers = _auth(_token(key, str(workspace)))
+        actor = str(uuid4())
+        start_headers = _auth(_token(key, str(workspace), sub=actor))
         decision_headers = _auth(_token(key, str(workspace)))
         decision_actor = runs.verify_token(decision_headers["Authorization"][7:], _b64(public))["sub"]
         model_requests = []
@@ -157,10 +158,12 @@ def test_restart_recovers_workflow_approvals(monkeypatch, kind, case):
                     stream = await client.get(f"/runs/{run_id}/events", headers=start_headers)
                     assert f"event: run.{expected}" in stream.text
                     assert 'event: stream.end' in stream.text
-                    source = await client.get(f"/runs/{run_id}/source", headers=start_headers)
+                    source = await client.get(f"/runs/{run_id}/source", headers=_auth(
+                        _source_token(key, str(workspace), actor, run_id),
+                    ))
                     assert source.status_code == 200
                     assert "execute_workflow" in source.text
-                    assert (await client.get(f"/runs/{run_id}/source", headers=decision_headers)).status_code == 404
+                    assert (await client.get(f"/runs/{run_id}/source", headers=decision_headers)).status_code == 403
 
                 rows = await pool.fetch("SELECT type, payload FROM runtime.run_events WHERE run_id = $1 ORDER BY seq", run_id)
                 assert [row["type"] for row in rows if row["type"].startswith("run.")][1:] == [f"run.{expected}"]

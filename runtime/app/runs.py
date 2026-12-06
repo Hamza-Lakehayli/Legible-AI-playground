@@ -136,7 +136,9 @@ async def _require_pool() -> Pool:
     return pool
 
 
-def _claims_from_request(request: Request, expected_demo: str | None = None) -> dict:
+def _claims_from_request(
+    request: Request, expected_demo: str | None = None, *, purpose: str = "run",
+) -> dict:
     authorization = request.headers.get("authorization", "")
     if not authorization.startswith("Bearer "):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing bearer token")
@@ -155,6 +157,12 @@ def _claims_from_request(request: Request, expected_demo: str | None = None) -> 
         raise HTTPException(status.HTTP_403_FORBIDDEN, "token is not valid for this demo")
     if claims["demo"] != "governed-agent":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "unsupported demo")
+    if claims.get("purpose", "run") != purpose:
+        raise HTTPException(403, "credential is not authorized for this operation")
+    if purpose != "run":
+        from .auth import validate_scoped_grant
+
+        validate_scoped_grant(claims)
     return claims
 
 
@@ -818,10 +826,14 @@ async def run_request(request_id: UUID, request: Request) -> JSONResponse:
 
 @router.get("/runs/{run_id}/source", response_class=PlainTextResponse)
 async def run_source(run_id: str, request: Request) -> PlainTextResponse:
-    claims = _claims_from_request(request)
-    pool = await _require_pool()
-    async with pool.acquire() as conn:
-        source = await conn.fetchval(
+    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+    try:
+        claims = _claims_from_request(request, purpose="source:read")
+        if claims.get("run_id") != run_id:
+            raise HTTPException(404, "source not found")
+        pool = await _require_pool()
+        async with pool.acquire() as conn:
+            source = await conn.fetchval(
             """SELECT events.payload ->> 'python'
                FROM runtime.run_events AS events
                JOIN runtime.runs AS runs ON runs.id = events.run_id
@@ -829,13 +841,14 @@ async def run_source(run_id: str, request: Request) -> PlainTextResponse:
                  AND runs.user_id = $3::uuid AND events.type = 'workflow.source'
                ORDER BY events.seq LIMIT 1""",
             run_id, claims["ws"], claims["sub"],
-        )
-    if not source:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "source not found")
-    return PlainTextResponse(source, headers={
-        "Cache-Control": "private, no-store",
-        "X-Content-Type-Options": "nosniff",
-    })
+            )
+        if not source:
+            raise HTTPException(404, "source not found")
+    except HTTPException as exc:
+        raise HTTPException(exc.status_code, exc.detail, headers=headers) from None
+    except Exception:
+        raise HTTPException(503, "source unavailable", headers=headers) from None
+    return PlainTextResponse(source, headers=headers)
 
 
 _STREAM_LOCK = 0x4C454749424C4502
@@ -951,7 +964,9 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
                 return
             async with pool.acquire() as conn:
                 rows = await conn.fetch(
-                    """SELECT r.status, e.seq, e.type, e.payload, e.created_at
+                    """SELECT r.status, e.seq, e.type,
+                              CASE WHEN e.type = 'workflow.source' THEN '{}'::jsonb ELSE e.payload END AS payload,
+                              e.created_at
                        FROM runtime.runs AS r
                        LEFT JOIN LATERAL (
                            SELECT seq, type, payload, created_at FROM runtime.run_events
@@ -981,17 +996,20 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
                 if row["type"] in {"workflow.source", "model.waiting", "model.wait_decision", "model.wait_closed"} and str(run["user_id"]) != claims["sub"]:
                     continue
                 payload = row["payload"]
+                kind = row["type"]
+                if kind == "workflow.source":
+                    kind, payload = "workflow.source_available", {}
                 if isinstance(payload, str):
                     payload = json.loads(payload)
                 event = {
                     "run_id": run_id,
                     "seq": row["seq"],
-                    "type": row["type"],
+                    "type": kind,
                     "payload": payload,
                     "ts": row["created_at"].timestamp(),
                 }
                 yield (
-                    f"id: {cursor}\nevent: {row['type']}\n"
+                    f"id: {cursor}\nevent: {kind}\n"
                     f"data: {json.dumps(event, separators=(',', ':'))}\n\n"
                 )
 

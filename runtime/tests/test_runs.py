@@ -284,7 +284,7 @@ def _b64(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
-def _token(private_key, workspace_id: str, *, demo="governed-agent") -> str:
+def _token(private_key, workspace_id: str, *, demo="governed-agent", **overrides) -> str:
     payload_data = json.dumps(
         {
             "sub": str(uuid4()),
@@ -293,6 +293,7 @@ def _token(private_key, workspace_id: str, *, demo="governed-agent") -> str:
             "plan": "free",
             "exp": time.time() + 300,
             "jti": str(uuid4()),
+            **overrides,
         }
     ).encode()
     payload = _b64(payload_data)
@@ -304,14 +305,22 @@ def _auth(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-def test_workflow_source_is_streamed_only_to_the_run_author(monkeypatch):
+def _source_token(key, workspace, actor, run_id, **overrides):
+    now = int(time.time())
+    claims = {"sub": actor, "run_id": run_id, "iat": now, "exp": now + 30,
+              "purpose": "source:read", "aud": "legible-runtime", **overrides}
+    return _token(key, workspace, **claims)
+
+
+def test_workflow_source_requires_a_separate_run_bound_grant(monkeypatch):
     pool = _Pool()
     key = Ed25519PrivateKey.generate()
     public_key = _b64(key.public_key().public_bytes(
         serialization.Encoding.Raw, serialization.PublicFormat.Raw,
     ))
     workspace = str(uuid4())
-    author = _token(key, workspace)
+    actor = str(uuid4())
+    author = _token(key, workspace, sub=actor)
     teammate = _token(key, workspace)
     monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
     monkeypatch.setattr(runs, "get_settings", lambda: SimpleNamespace(
@@ -335,8 +344,12 @@ def test_workflow_source_is_streamed_only_to_the_run_author(monkeypatch):
         assert response.status_code == 201
         url = f"/runs/{response.json()['run_id']}/events"
         stream = client.get(url, headers=_auth(author))
-        assert "event: workflow.source" in stream.text
-        assert "Verbatim source modules" in stream.text
+        assert "event: workflow.source_available\n" in stream.text
+        assert "Verbatim source modules" not in stream.text
+        assert '"python"' not in stream.text
+        replay = client.get(url, headers={**_auth(author), "Last-Event-ID": "1"})
+        assert "event: workflow.source_available\n" in replay.text
+        assert '"python"' not in replay.text
         shared = client.get(url, headers=_auth(teammate))
         assert "event: run.completed" in shared.text
         assert "event: workflow.source" not in shared.text
@@ -346,18 +359,27 @@ def test_workflow_source_is_streamed_only_to_the_run_author(monkeypatch):
         snapshot = next(e["payload"]["python"] for e in events if e["type"] == "workflow.source")
         count = len(events)
         status_before = pool.connection.runs[run_id].copy()
+        grant = _auth(_source_token(key, workspace, actor, run_id))
         for _ in range(2):
-            result = client.get(source_url, headers=_auth(author))
+            result = client.get(source_url, headers=grant)
             assert result.content == snapshot.encode()
             assert result.headers["cache-control"] == "private, no-store"
-        assert client.get(source_url, headers=_auth(teammate)).status_code == 404
-        assert client.get(source_url, headers=_auth(_token(key, str(uuid4())))).status_code == 404
+        denied = client.get(source_url, headers=_auth(author))
+        assert denied.status_code == 403
+        assert denied.headers["cache-control"] == "private, no-store"
+        assert client.get(source_url, headers=_auth(_source_token(key, workspace, str(uuid4()), run_id))).status_code == 404
+        assert client.get(source_url, headers=_auth(_source_token(key, str(uuid4()), actor, run_id))).status_code == 404
+        assert client.get(source_url, headers=_auth(_source_token(key, workspace, actor, "wrong-run"))).status_code == 404
+        assert client.get(source_url, headers=_auth(_source_token(key, workspace, actor, run_id, exp=int(time.time()) + 60))).status_code == 401
+        assert client.post("/runs", headers=grant, json={"input": "test"}).status_code == 403
+        assert client.post("/approvals/unrelated", headers=grant, json={"decision": "approved"}).status_code == 403
+        assert client.get(url, headers=grant).status_code == 403
         assert client.get(source_url).status_code == 401
         assert len(events) == count
         assert pool.connection.runs[run_id] == status_before
         assert pool.connection.approvals == {}
         pool.connection.runs["old-run"] = status_before.copy()
-        assert client.get("/runs/old-run/source", headers=_auth(author)).status_code == 404
+        assert client.get("/runs/old-run/source", headers=_auth(_source_token(key, workspace, actor, "old-run"))).status_code == 404
 
 
 def test_persisted_run_stream_and_resume(monkeypatch) -> None:

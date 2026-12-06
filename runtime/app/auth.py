@@ -12,6 +12,7 @@ import binascii
 import json
 import math
 import time
+from uuid import UUID
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -48,3 +49,18 @@ def verify_token(token: str, public_key_b64: str | None) -> dict:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "token expired")
 
     return claims
+
+
+def validate_scoped_grant(claims: dict) -> None:
+    try:
+        for key in ("sub", "ws", "jti"):
+            UUID(claims[key])
+        issued, expiry = claims["iat"], claims["exp"]
+        if (
+            claims.get("aud") != "legible-runtime"
+            or type(issued) is not int or type(expiry) is not int
+            or not 0 < expiry - issued <= 30 or issued > time.time() + 2
+        ):
+            raise ValueError
+    except (AttributeError, TypeError, KeyError, ValueError):
+        raise HTTPException(401, "invalid scoped credential") from None
