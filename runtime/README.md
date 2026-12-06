@@ -40,6 +40,11 @@ treated as untrusted, and the refund policy still requires human approval.
   runs count until terminal. Capacity
   returns `503`, `detail.code: "run_capacity"`, and a short `Retry-After`.
   Rejected starts use neither quota nor a run row.
+- For the three-run pilot set `MAX_ACTIVE_RUNS=3` and
+  `MAX_ACTIVE_RUNS_PER_WORKSPACE=3` on the staging runtime. Keep the application
+  defaults elsewhere. These are shared database limits, so another instance
+  does not create another set of slots. The admission tests cover the pilot
+  with one workspace and with separate workspaces.
 - SSE allows up to 32 open streams globally and 4 per workspace, including
   terminal replay. Connections renew a 45-second database lease; disconnect
   releases it. At capacity, the endpoint returns `503` and `Retry-After: 5`.

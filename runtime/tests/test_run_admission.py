@@ -13,7 +13,9 @@ from app.main import app
 from tests.test_runs import _async_value
 
 
-@pytest.mark.parametrize("case", ["quota", "capacity", "rollback", "request-id", "workspace"])
+@pytest.mark.parametrize("case", [
+    "quota", "capacity", "rollback", "request-id", "workspace", "pilot-shared", "pilot-split",
+])
 def test_run_admission_transactions(monkeypatch, case):
     url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
     if not url:
@@ -25,7 +27,8 @@ def test_run_admission_transactions(monkeypatch, case):
         pool = await asyncpg.create_pool(url, min_size=2, max_size=8)
         workspaces = [uuid4() for _ in range(6)]
         user = uuid4()
-        cap = 2 if case == "capacity" else 8
+        pilot = case in {"pilot-shared", "pilot-split"}
+        cap = 3 if pilot else 2 if case == "capacity" else 8
         limit = 2 if case == "quota" else 60
         dispatched = []
 
@@ -42,7 +45,7 @@ def test_run_admission_transactions(monkeypatch, case):
         monkeypatch.setattr(runs, "_run_worker", worker)
         monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
         monkeypatch.setattr(runs, "get_settings", lambda: SimpleNamespace(
-            nvidia_model="fixture", max_active_runs=cap, max_active_runs_per_workspace=2,
+            nvidia_model="fixture", max_active_runs=cap, max_active_runs_per_workspace=3 if pilot else 2,
         ))
         try:
             async with httpx.AsyncClient(
@@ -95,6 +98,30 @@ def test_run_admission_transactions(monkeypatch, case):
                     other = await start(workspace, request_id=request_id, actor=uuid4())
                     assert other.status_code == 201 and other.json()["run_id"] != first.json()["run_id"]
                     assert await counts() == (2, 2)
+                    return
+
+                if pilot:
+                    targets = [workspaces[0]] * 4 if case == "pilot-shared" else workspaces[:4]
+                    accepted = await asyncio.gather(*(
+                        start(ws, request_id=str(uuid4())) for ws in targets[:2]
+                    ))
+                    assert [response.status_code for response in accepted] == [201, 201]
+                    waiting = accepted[0].json()["run_id"]
+                    await pool.execute("UPDATE runtime.runs SET status = 'waiting' WHERE id = $1", waiting)
+                    request_id = str(uuid4())
+                    third = await start(targets[2], request_id=request_id)
+                    assert third.status_code == 201
+                    overflow_id = str(uuid4())
+                    overflow = await start(targets[3], request_id=overflow_id)
+                    assert overflow.status_code == 503 and overflow.headers["Retry-After"] == "5"
+                    assert overflow.json()["detail"]["code"] == "run_capacity"
+                    repeated = await start(targets[2], request_id=request_id)
+                    assert repeated.status_code == 201 and repeated.json() == third.json()
+                    assert await counts() == (3, 3)
+                    assert len(set(dispatched)) == len(dispatched) == 3
+                    await pool.execute("UPDATE runtime.runs SET status = 'completed' WHERE id = $1", waiting)
+                    assert (await start(targets[3], request_id=overflow_id)).status_code == 201
+                    assert await counts() == (4, 4)
                     return
 
                 if case == "workspace":
