@@ -320,7 +320,13 @@ def main():
             serialization.Encoding.Raw, serialization.PublicFormat.Raw
         )), "MAX_ACTIVE_RUNS": "3", "MAX_ACTIVE_RUNS_PER_WORKSPACE": "3",
             "NVIDIA_BASE_URL": provider, "NVIDIA_API_KEY": "fixture", "NVIDIA_MODEL": "fixture",
-            "FALLBACK_MODEL": "fixture", "MODEL_REQUEST_BUDGET_SECONDS": "20"}
+            "FALLBACK_MODEL": "fixture", "MODEL_REQUEST_BUDGET_SECONDS": "20",
+            "HOSTED_MODEL_RATES": json.dumps({"fixture": {
+                "input_microusd_per_million": 1_000_000, "output_microusd_per_million": 1_000_000,
+                "max_billable_input_tokens": 1000, "max_billable_output_tokens": 1000,
+            }}),
+            "HOSTED_RUN_BUDGET_MICROUSD": "10000", "HOSTED_WORKSPACE_MONTH_BUDGET_MICROUSD": "100000",
+            "HOSTED_GLOBAL_MONTH_BUDGET_MICROUSD": "10000000"}
         with subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
              "--port", str(args.port), "--workers", "1", "--log-level", "warning"],

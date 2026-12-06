@@ -169,6 +169,8 @@ class _Connection:
 
     async def fetchval(self, query, *args):
         sql = " ".join(query.split())
+        if sql == "SELECT accepting AND billing_safe FROM runtime.admission_control":
+            return True
         if sql.startswith("SELECT guardrail_policy FROM runtime.runs"):
             return self.runs.get(args[0], {}).get("guardrail_policy")
         if sql.startswith("SELECT r.id FROM runtime.runs"):

@@ -165,3 +165,32 @@ server-issued, run-specific source grant; existing run tokens cannot
 retrieve Python. The browser receives a source availability marker over SSE
 and requests bytes from the authenticated web route on demand. See the
 [rollout gates and detection limits](../docs/release/agent-guardrails.md).
+
+## Hosted model spend and draining
+
+Apply runtime migration `009_hosted_budget.sql` before running this revision.
+Hosted workers reserve each primary/fallback attempt in `runtime.hosted_model_attempts`.
+Local exported Python uses the recipient's model account and does not use this ledger.
+Set `HOSTED_RUN_BUDGET_MICROUSD`, `HOSTED_WORKSPACE_MONTH_BUDGET_MICROUSD`, and
+`HOSTED_GLOBAL_MONTH_BUDGET_MICROUSD` to operator-approved positive amounts
+(one USD = 1,000,000 microdollars). Default zero means no hosted model dispatch.
+`HOSTED_MODEL_RATES` is a JSON object keyed by exact configured model ID; each
+entry takes `input_microusd_per_million`, `output_microusd_per_million`,
+`max_billable_input_tokens`, and `max_billable_output_tokens`. The token bounds
+must cover the provider's full billed usage including hidden overhead and
+reasoning. Configure only endpoints whose currency and billing formula match
+these limits and whose usage fields are authoritative. Use the same limits on
+all instances. If actual usage is absent or an attempt times out, its upper
+bound stays held in the UTC month of reservation. Do not clear holds without
+provider reconciliation. Usage over a configured maximum pauses billing and
+admissions until an operator investigates. A paid provider-side account limit
+is an independent backstop.
+
+Drain new starts through the runtime DB (using an authorized operator role).
+Set `runtime.admission_control.accepting=false` in a transaction holding the
+same `pg_advisory_xact_lock` as `runtime/app/runs.py::_ADMISSION_LOCK`; this
+waits for admissions already being committed. Verify that old request IDs,
+approvals, streams and slow-model choices continue while counting nonterminal
+runs. Restore `accepting=true` only after rollout checks pass; do not reopen
+`billing_safe` without reconciling the billing anomaly. Ordinary `accepting`
+drains do not block calls made by workers already admitted.

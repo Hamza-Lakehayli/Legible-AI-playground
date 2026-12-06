@@ -14,7 +14,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
 from .guardrails import GuardrailBlocked, current_guardrails
-from .model_requests import ModelRequestCancelled
+from .model_requests import HostedBudgetError, ModelRequestCancelled
 
 from .demos.governed_agent import (
     _TOOLS,
@@ -550,6 +550,9 @@ async def execute_workflow(
         return
     except GuardrailBlocked as exc:
         await _finish(run_id, "failed", {"code": "guardrail_blocked", "message": str(exc)},
+                      emit, set_status, finish)
+    except HostedBudgetError as exc:
+        await _finish(run_id, "failed", {"code": "hosted_budget", "message": str(exc)},
                       emit, set_status, finish)
     except ModelRequestCancelled:
         await _finish(run_id, "cancelled", {

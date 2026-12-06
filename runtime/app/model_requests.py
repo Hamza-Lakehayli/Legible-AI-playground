@@ -26,6 +26,15 @@ class ModelRequestCancelled(RuntimeError):
     """The run author cancelled a slow completion."""
 
 
+class HostedBudgetError(RuntimeError):
+    """Safe error; budget blocks never fall back to a different model."""
+
+
+reserve_hosted_attempt: ContextVar[Callable[..., Awaitable[Any]] | None] = ContextVar(
+    "reserve_hosted_attempt", default=None,
+)
+
+
 SLOW_RESPONSE_SECONDS = 60
 WAIT_EXTENSION_SECONDS = 300
 model_wait_control: ContextVar[Callable[[str, str], Awaitable[str | None]] | None] = ContextVar(
@@ -130,6 +139,8 @@ async def _request_with_budget(body: dict[str, Any], *, extension: float = 0) ->
                             payload = {**body, "model": model, "messages": messages}
                             if len(json.dumps(payload, ensure_ascii=False).encode()) > MAX_BYTES:
                                 _block_model_size("model_input")
+                            reserve = reserve_hosted_attempt.get()
+                            reservation = await reserve(model, body.get("max_tokens")) if reserve else None
                             async with client.stream(
                                 "POST",
                                 f"{settings.nvidia_base_url.rstrip('/')}/chat/completions",
@@ -150,6 +161,8 @@ async def _request_with_budget(body: dict[str, Any], *, extension: float = 0) ->
                     else:
                         try:
                             result = json.loads(data)
+                            if reservation is not None and isinstance(result, dict):
+                                await reservation.settle(result.get("usage"))
                             raw = result["choices"][0]["message"]
                             if not isinstance(raw, dict):
                                 raise TypeError

@@ -24,6 +24,7 @@ from .guardrails import (
 )
 from langsmith import tracing_context
 from .workspace_policy import change_policy, policy_summary, read_policy
+from .hosted_budget import reserve_attempt
 from .builder import (
     AgentSpec,
     WorkflowContinuation,
@@ -373,10 +374,12 @@ async def reconcile_runs_periodically() -> None:
 
 
 def _failure_payload(exc: Exception) -> dict:
-    from .model_requests import ModelRequestError
+    from .model_requests import HostedBudgetError, ModelRequestError
 
     if isinstance(exc, GuardrailBlocked):
         return {"code": "guardrail_blocked", "message": str(exc)}
+    if isinstance(exc, HostedBudgetError):
+        return {"code": "hosted_budget", "message": str(exc)}
     if isinstance(exc, ModelRequestError):
         return {"code": "model_error", "message": str(exc), "attempts": exc.attempts}
     return {"code": "runtime_error", "message": "The run could not be completed."}
@@ -398,12 +401,19 @@ async def _renew_lease(run_id: str, owner: UUID) -> None:
 
 
 async def _with_lease(worker, run_id: str, body, owner: UUID, policy: Policy) -> None:
+    from .model_requests import reserve_hosted_attempt
+
+    async def reserve(model, max_tokens):
+        return await reserve_attempt(await _require_pool(), get_settings(), run_id, owner, model, max_tokens)
+
     heartbeat = asyncio.create_task(_renew_lease(run_id, owner))
     token = model_wait_control.set(partial(_control_model_wait, run_id, owner))
+    budget_token = reserve_hosted_attempt.set(reserve)
     try:
         with enforcement(Guardrails(policy)), tracing_context(enabled=False):
             await worker(run_id, body, owner=owner)
     finally:
+        reserve_hosted_attempt.reset(budget_token)
         model_wait_control.reset(token)
         heartbeat.cancel()
         result, = await asyncio.gather(heartbeat, return_exceptions=True)
@@ -812,6 +822,9 @@ async def start_run(request: Request) -> dict:
                     if existing["request_digest"] != digest:
                         raise HTTPException(409, "Request ID already belongs to a different run request")
                     return {"run_id": existing["id"], "status": existing["status"]}
+            if await conn.fetchval("SELECT accepting AND billing_safe FROM runtime.admission_control") is not True:
+                raise HTTPException(503, {"code": "admissions_paused", "message": "New runs are temporarily paused."},
+                                    headers={"Retry-After": "60"})
             policy = await read_policy(conn, claims["ws"])
             guard = Guardrails(policy)
             try:

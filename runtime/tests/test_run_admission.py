@@ -63,7 +63,15 @@ def test_policy_is_purpose_limited_and_pinned_on_admission(monkeypatch):
                     assert json.loads(stored)["revision"] == expected
                 assert await pool.fetchval("SELECT sum(runs) FROM runtime.usage_daily WHERE workspace_id = $1::uuid",
                                            workspace) == 2
+                await pool.execute("UPDATE runtime.admission_control SET accepting=false")
+                refused = await client.post("/runs", headers=cached, json={"input": "New"})
+                assert refused.status_code == 503 and refused.json()["detail"]["code"] == "admissions_paused"
+                assert (await client.post("/runs", headers=cached, json=first_body)).json() == first.json()
+                assert (await client.get(f"/run-requests/{first_body['request_id']}", headers=cached)).status_code == 200
+                assert await pool.fetchval("SELECT sum(runs) FROM runtime.usage_daily WHERE workspace_id=$1::uuid",
+                                           workspace) == 2
         finally:
+            await pool.execute("UPDATE runtime.admission_control SET accepting=true")
             for table in ("workspace_guardrail_changes", "workspace_guardrails", "runs", "usage_daily"):
                 await pool.execute(f"DELETE FROM runtime.{table} WHERE workspace_id = $1::uuid", workspace)
             await pool.close()

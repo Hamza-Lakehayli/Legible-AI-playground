@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     model_request_budget_seconds: float = Field(default=300, gt=0, le=600)
     max_active_runs: int = Field(default=8, ge=1, le=100)
     max_active_runs_per_workspace: int = Field(default=2, ge=1)
+    hosted_model_rates: dict[str, dict[str, int]] = Field(default_factory=dict)
+    hosted_run_budget_microusd: int = Field(default=0, ge=0)
+    hosted_workspace_month_budget_microusd: int = Field(default=0, ge=0)
+    hosted_global_month_budget_microusd: int = Field(default=0, ge=0)
 
     redis_url: str | None = None
     allowed_origin: str = "http://localhost:3000"
