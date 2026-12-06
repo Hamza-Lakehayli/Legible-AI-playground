@@ -23,5 +23,5 @@ export type ProviderAllowances = {
 };
 export type InferenceSelection = {
   funding_mode: FundingMode;
-  model_selection?: { provider_id: ProviderId; model_id: string; connection_id?: string };
+  model_selection?: { provider_id: ProviderId; model_id: string; connection_id?: string; connection_generation?: number };
 };

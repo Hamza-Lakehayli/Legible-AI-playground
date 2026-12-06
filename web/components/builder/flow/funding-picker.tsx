@@ -1,77 +1,113 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ButtonLink } from "@/components/ui/button";
+import type { InferencePreference } from "@/lib/builder/schema";
 import { providerNames, type FundingMode, type InferenceSelection, type ProviderAllowances,
   type ProviderConnection, type ProviderRoute } from "@/lib/providers";
 
 const control = "w-full rounded-control border border-line bg-surface px-2 py-1 text-xs";
 const keyFor = (route: ProviderRoute) => `${route.provider_id}:${route.model_id}`;
 
-export function FundingPicker({ disabled, tools, refreshKey, onChange, onOptions }: {
-  disabled: boolean; tools: boolean; refreshKey: string | null;
-  onChange: (selection: InferenceSelection | null | undefined) => void;
-  onOptions: (routes: ProviderRoute[]) => void;
-}) {
-  const [routes, setRoutes] = useState<ProviderRoute[]>([]);
-  const [connections, setConnections] = useState<ProviderConnection[]>([]);
-  const [allowances, setAllowances] = useState<ProviderAllowances | null>(null);
-  const [mode, setMode] = useState<FundingMode>("hosted_free");
-  const [model, setModel] = useState("");
-  const [consent, setConsent] = useState(false);
-  const [open, setOpen] = useState(false);
+type FundingData = { workflow: string; routes: ProviderRoute[]; connections: ProviderConnection[];
+  allowances: ProviderAllowances | null; unavailable: boolean };
 
-  useEffect(() => {
+async function readFunding(workflow: string, signal: AbortSignal): Promise<FundingData> {
+  async function read<T>(path: string) {
+    const response = await fetch(path, { cache: "no-store", signal }).catch(() => null);
+    const value: T | null = response?.ok ? await response.json().catch(() => null) : null;
+    return { value, unavailable: !value && response?.status !== 401 };
+  }
+  const [catalogue, owned, counters] = await Promise.all([
+    read<{ routes: ProviderRoute[] }>("/api/providers/catalog"),
+    read<{ connections: ProviderConnection[] }>("/api/providers/connections"),
+    read<ProviderAllowances>("/api/playground/allowances"),
+  ]);
+  return { workflow, routes: catalogue.value?.routes ?? [], connections: owned.value?.connections ?? [],
+    allowances: counters.value, unavailable: catalogue.unavailable || owned.unavailable || counters.unavailable };
+}
+
+export function useFundingSelection(workflow: string, preference: InferencePreference | undefined, tools: boolean) {
+  const [data, setData] = useState<FundingData>();
+  const [confirmed, setConfirmed] = useState<string | null>(null);
+  const request = useRef<AbortController | null>(null);
+  const refresh = useCallback(() => {
+    request.current?.abort();
     const controller = new AbortController();
-    async function read(path: string) {
-      const response = await fetch(path, { cache: "no-store", signal: controller.signal });
-      return response.ok ? await response.json() : null;
-    }
-    void Promise.all([
-      read("/api/providers/catalog"), read("/api/providers/connections"), read("/api/playground/allowances"),
-    ]).then(([catalogue, owned, counters]) => {
-      if (!controller.signal.aborted) {
-        setRoutes(catalogue?.routes ?? []);
-        setConnections(owned?.connections ?? []);
-        setAllowances(counters);
-      }
-    }).catch(() => {});
-    return () => controller.abort();
-  }, [refreshKey, open]);
-
-  const options = routes.filter((route) => route.funding_mode === mode && (!tools || route.tools));
-  const chosen = options.find((route) => keyFor(route) === model);
-  const connection = connections.find((item) => item.provider_id === chosen?.provider_id);
+    request.current = controller;
+    return readFunding(workflow, controller.signal).then((result) => {
+      if (!controller.signal.aborted) setData(result);
+    });
+  }, [workflow]);
   useEffect(() => {
-    const visible = routes.filter((route) => route.funding_mode === mode && (!tools || route.tools));
-    onOptions(chosen ? visible.filter((route) => route.provider_id === chosen.provider_id) : []);
-    if (!routes.length && mode === "hosted_free" && !model) {
-      // Old, explicitly enabled local fixtures can still use the legacy token.
-      onChange(undefined);
-    } else if (mode === "byok" && (!chosen || !connection || !consent)) {
-      onChange(null);
-    } else if (model && !chosen) {
-      onChange(null);
-    } else {
-      onChange({ funding_mode: mode, ...(chosen ? { model_selection: {
+    void refresh();
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      request.current?.abort();
+    };
+  }, [refresh]);
+
+  const current = data?.workflow === workflow ? data : undefined;
+  const mode = preference?.funding_mode ?? "hosted_free";
+  const model = preference?.provider_id ? `${preference.provider_id}:${preference.model_id}` : "";
+  const options = (current?.routes ?? []).filter((route) => route.funding_mode === mode && (!tools || route.tools));
+  const chosen = options.find((route) => keyFor(route) === model);
+  const connection = mode === "byok" && chosen ? current?.connections.find(
+    (item) => item.provider_id === chosen.provider_id && item.check_status !== "invalid",
+  ) : undefined;
+  const consentKey = connection ? JSON.stringify([workflow, mode, model, connection.id, connection.generation]) : null;
+  const consent = consentKey !== null && consentKey === confirmed;
+  const allowances = current?.allowances;
+  const eligible = !allowances || (allowances.accepting && allowances[mode].remaining > 0
+    && (mode !== "hosted_free" || !current?.routes.some((route) => route.funding_mode === "hosted_free")
+      || allowances.hosted_available));
+  const modernHosted = mode === "hosted_free" && (Boolean(model) || options.length > 0 || Boolean(preference));
+
+  let selection: InferenceSelection | null | undefined;
+  if (!eligible || (model && !chosen) || (mode === "byok" && !consent)) {
+    selection = null;
+  } else if (mode === "byok" || modernHosted) {
+    selection = {
+      funding_mode: mode,
+      ...(chosen ? { model_selection: {
         provider_id: chosen.provider_id, model_id: chosen.model_id,
-        ...(mode === "byok" && connection ? { connection_id: connection.id } : {}),
-      }} : {}) });
-    }
-  }, [routes, mode, model, tools, consent, chosen, connection, onChange, onOptions]);
+        ...(connection ? { connection_id: connection.id, connection_generation: connection.generation } : {}),
+      } } : {}),
+    };
+  }
+  return { mode, model, options, chosen, connection, allowances, consent, selection, refresh,
+    loading: !current, unavailable: current?.unavailable,
+    setConsent: (value: boolean) => setConfirmed(value ? consentKey : null),
+    overrides: chosen ? options.filter((route) => route.provider_id === chosen.provider_id) : [] };
+}
+
+export interface FundingPickerProps {
+  disabled: boolean;
+  funding: ReturnType<typeof useFundingSelection>;
+  onPreference: (preference: InferencePreference) => void;
+}
+
+export function FundingPicker({ disabled, funding, onPreference }: FundingPickerProps) {
+  const { mode, model, options, chosen, connection, allowances, consent, setConsent, refresh, loading, unavailable } = funding;
+  function choose(preference: InferencePreference) {
+    setConsent(false);
+    onPreference(preference);
+  }
 
   const selectedAllowance = allowances?.[mode];
   return (
-    <details className="border-b border-line px-4 py-1 text-xs" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <details className="border-b border-line px-4 py-1 text-xs" onToggle={(event) => {
+      if (event.currentTarget.open) void refresh();
+    }}>
       <summary className="cursor-pointer py-1 font-medium">
         Model and funding · {mode === "byok" ? "My API key" : "Legible Free"}
       </summary>
       <fieldset disabled={disabled} className="grid gap-2 pb-2 sm:grid-cols-2">
         <label className="space-y-1">
           <span>Run with</span>
-          <select value={mode} className={control} onChange={(event) => {
-            setMode(event.target.value as FundingMode); setModel(""); setConsent(false);
-          }}>
+          <select value={mode} className={control}
+            onChange={(event) => choose({ funding_mode: event.target.value as FundingMode })}>
             <option value="hosted_free">Legible Free</option>
             <option value="byok">My API key</option>
           </select>
@@ -79,18 +115,24 @@ export function FundingPicker({ disabled, tools, refreshKey, onChange, onOptions
         <label className="space-y-1">
           <span>Workflow model</span>
           <select value={model} className={control} onChange={(event) => {
-            setModel(event.target.value); setConsent(false);
+            const route = options.find((option) => keyFor(option) === event.target.value);
+            choose(route ? { funding_mode: mode, provider_id: route.provider_id, model_id: route.model_id }
+              : { funding_mode: mode });
           }}>
             <option value="">{mode === "byok" ? "Choose a model" : "Auto · approved Legible models"}</option>
+            {model && !chosen && <option value={model}>Unavailable: {model}</option>}
             {options.map((route) => <option key={keyFor(route)} value={keyFor(route)}>
               {providerNames[route.provider_id]} · {route.model_id}
             </option>)}
           </select>
         </label>
-        <p className="text-muted sm:col-span-2">
+        <p className="text-muted sm:col-span-2" role="status">
           {selectedAllowance ? `${selectedAllowance.remaining} of ${selectedAllowance.limit} runs remaining this ${selectedAllowance.period}. Reset: ${
             new Date(selectedAllowance.resets_at).toLocaleString("en", { timeZone: "UTC", timeZoneName: "short" })}.`
-            : "Sign in to see your server-calculated allowance."}
+            : loading ? "Checking model availability…" : unavailable
+              ? "Provider settings or allowances are temporarily unavailable." : "Sign in to see your server-calculated allowance."}
+          {allowances && !allowances.accepting && " New runs are paused. You can still edit workflows."}
+          {selectedAllowance?.remaining === 0 && " Switch funding or wait for the reset."}
           {allowances && mode === "hosted_free" && !allowances.hosted_available && " Shared hosted capacity is unavailable."}
         </p>
         {mode === "byok" && (
@@ -98,7 +140,8 @@ export function FundingPicker({ disabled, tools, refreshKey, onChange, onOptions
             <ButtonLink href="/dashboard/providers" variant="secondary" size="sm">Manage AI provider connections</ButtonLink>
             <p className="text-muted">{connection ? "Active connection selected." : "Choose a model from a connected provider."}</p>
             <label className="flex items-start gap-2">
-              <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} />
+              <input type="checkbox" checked={consent} disabled={!connection}
+                onChange={(event) => setConsent(event.target.checked)} />
               {chosen ? `Use my ${providerNames[chosen.provider_id]} account. ${chosen.disclosure}` : "Use my provider account for this run."}
             </label>
           </div>

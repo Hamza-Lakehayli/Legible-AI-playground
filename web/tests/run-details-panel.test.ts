@@ -133,10 +133,10 @@ describe("RunDetailsPanel", () => {
         issues: [],
          graph: TEMPLATE_WORKFLOW,
          onShowNode: vi.fn(),
-         onFunding: vi.fn(),
-         onModelOptions: vi.fn(),
-         fundingIncomplete: false,
-         modelTools: true,
+        funding: { mode: "hosted_free", model: "", options: [], overrides: [], loading: false,
+          refresh: vi.fn(), setConsent: vi.fn(), consent: false, selection: undefined, chosen: undefined,
+          connection: undefined, allowances: undefined, unavailable: false },
+        onPreference: vi.fn(),
       }),
     );
 

@@ -21,6 +21,7 @@ class ModelSelection(BaseModel):
     provider_id: Provider | None = None
     model_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:/-]{1,120}$")
     connection_id: UUID | None = None
+    connection_generation: int | None = Field(default=None, strict=True, ge=1, le=2**31 - 1)
 
 
 class PinnedRoute(BaseModel):
@@ -90,10 +91,11 @@ async def pin_selection(conn, settings, claims, mode: Funding, selection, *, too
     if mode == "byok":
         if not selection or selection.connection_id is None:
             raise ProviderUnavailable("Choose an active connection before starting a BYOK run.")
-        row = await active_connection(conn, claims["ws"], claims["sub"], selection.connection_id, selection.provider_id)
+        row = await active_connection(conn, claims["ws"], claims["sub"], selection.connection_id,
+                                      selection.provider_id, selection.connection_generation)
         return RunInference(mode=mode, routes=[PinnedRoute.from_route(available[0])],
                             connection=row["id"], generation=row["generation"], overrides=extra)
-    if selection and selection.connection_id is not None:
+    if selection and (selection.connection_id is not None or selection.connection_generation is not None):
         raise ProviderUnavailable("Legible-funded runs do not accept a user connection.")
     # Hosted Auto can change between stateless compatible Wave A chat routes.
     # Explicit selection and BYOK always pin just one route.

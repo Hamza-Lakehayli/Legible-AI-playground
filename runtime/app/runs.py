@@ -881,6 +881,9 @@ async def start_run(request: Request) -> dict:
         if body.funding_mode is None and body.model_selection is None:
             omitted |= {"funding_mode", "model_selection"}
         payload = body.model_dump(mode="json", exclude=omitted)
+        if body.model_selection is not None and body.model_selection.connection_generation is None:
+            # Keep request digests stable for Wave A clients predating the generation fence.
+            payload["model_selection"].pop("connection_generation")
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     async with pool.acquire() as conn:
