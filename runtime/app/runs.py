@@ -31,6 +31,7 @@ from .provider_routing import (
     ModelSelection, RunInference, dispatch_targets, funding_authorized, hosted_routes_available,
     inference_binding, pin_selection, playable_binding,
 )
+from .provider_usage import provider_usage_summary
 from .providers import Funding, approved_routes
 from .builder import (
     AgentSpec,
@@ -335,6 +336,18 @@ async def _set_status(run_id: str, run_status: str, *, owner: UUID) -> None:
 
 async def _finish_locked(conn: Any, run_id: str, outcome: str, payload: dict) -> None:
     await _write_findings(conn, run_id)
+    mode = await conn.fetchval("SELECT inference->>'mode' FROM runtime.runs WHERE id=$1", run_id)
+    if mode in ("hosted_free", "byok"):
+        summary = await provider_usage_summary(conn, run_id, mode, completed=outcome == "completed")
+        await conn.execute("UPDATE runtime.runs SET provider_usage_summary=$2::jsonb WHERE id=$1",
+                           run_id, json.dumps(summary))
+        payload = {**payload, "provider_usage_summary": summary}
+        for field, dimension in (("tokens_in", "input"), ("tokens_out", "output")):
+            count = summary[dimension]["known_tokens"]
+            if count is None or count >= 2**31:
+                payload.pop(field, None)
+            else:
+                payload[field] = count
     await _insert_event(conn, run_id, f"run.{outcome}", payload)
     await conn.execute(
         """UPDATE runtime.runs SET status = $2, ended_at = now(),

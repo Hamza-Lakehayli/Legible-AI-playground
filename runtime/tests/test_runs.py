@@ -199,6 +199,8 @@ class _Connection:
             return True
         if sql.startswith("SELECT guardrail_policy FROM runtime.runs"):
             return self.runs.get(args[0], {}).get("guardrail_policy")
+        if sql.startswith("SELECT inference->>'mode' FROM runtime.runs"):
+            return None  # The in-memory harness models historical unbound runs.
         if sql.startswith("SELECT r.id FROM runtime.runs"):
             approval = self.approvals.get(args[0])
             return approval["run_id"] if approval and approval["workspace_id"] == args[1] else None

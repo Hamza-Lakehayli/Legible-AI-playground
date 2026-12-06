@@ -434,10 +434,12 @@ def test_funding_ledgers_and_credential_handoff_on_real_database(monkeypatch):
         client_class = httpx.AsyncClient
         calls = []
         blocked_method = None
+        omit_next_usage = False
         dispatch_entered, allow_headers = asyncio.Event(), asyncio.Event()
         switches = await pool.fetchrow("SELECT accepting,billing_safe FROM runtime.admission_control")
 
         async def provider(request):
+            nonlocal omit_next_usage
             if request.method == blocked_method:
                 dispatch_entered.set()
                 await allow_headers.wait()
@@ -445,9 +447,11 @@ def test_funding_ledgers_and_credential_handoff_on_real_database(monkeypatch):
                 return httpx.Response(200)
             calls.append((request.url.host, request.headers["Authorization"]))
             model = json.loads(request.content)["model"]
+            usage = {} if omit_next_usage else {"prompt_tokens": 12, "completion_tokens": 5}
+            omit_next_usage = False
             return httpx.Response(200, json={
                 "model": model, "choices": [{"message": {"content": "Synthetic provider reply"}}],
-                "usage": {"prompt_tokens": 12, "completion_tokens": 5},
+                "usage": usage,
             })
 
         monkeypatch.setattr(model_requests.httpx, "AsyncClient",
@@ -469,6 +473,16 @@ def test_funding_ledgers_and_credential_handoff_on_real_database(monkeypatch):
             result = await client.get(f"/runs/{run_id}/events", headers=signed(), timeout=6)
             assert result.status_code == 200
             return result.text
+
+        async def pending_approval(run_id):
+            async with asyncio.timeout(5):
+                while True:
+                    pending = await pool.fetchval(
+                        "SELECT id FROM runtime.approvals WHERE run_id=$1 AND status='pending'", run_id,
+                    )
+                    if pending:
+                        return pending
+                    await asyncio.sleep(0.01)
 
         try:
             async with client_class(transport=httpx.ASGITransport(app=main.app), base_url="http://runtime") as client:
@@ -564,12 +578,7 @@ def test_funding_ledgers_and_credential_handoff_on_real_database(monkeypatch):
                     finally:
                         blocked_method = None
                         allow_headers.set()
-                    async with asyncio.timeout(5):
-                        while not pending_id:
-                            pending_id = await pool.fetchval(
-                                "SELECT id FROM runtime.approvals WHERE run_id=$1 AND status='pending'", paused,
-                            )
-                            await asyncio.sleep(0.01)
+                    pending_id = await pending_approval(paused)
                     over_quota = await client.post("/runs", headers=signed(), json={**request, "request_id": str(uuid4())})
                     assert over_quota.status_code == 429
                     assert over_quota.json()["detail"]["code"] == "byok_platform_quota_exhausted"
@@ -590,6 +599,32 @@ def test_funding_ledgers_and_credential_handoff_on_real_database(monkeypatch):
                 denied = await client.post("/runs", headers=signed(), json={**request, "request_id": str(uuid4())})
                 assert denied.status_code == 422 and CANARY not in denied.text
                 assert await pool.fetchval("SELECT sum(runs) FROM runtime.byok_usage_daily WHERE workspace_id=$1::uuid", workspace) == 2
+                settings.byok_daily_limit = 3
+                new = await client.post("/provider-connections", headers=signed("providers:save", provider="openai"),
+                                        json={"api_key": CANARY})
+                omit_next_usage = True
+                async with main.lifespan(main.app):
+                    incomplete = await client.post("/runs", headers=signed(), json={
+                        **guarded, "request_id": str(uuid4()),
+                        "model_selection": {**selection, "connection_id": new.json()["id"]},
+                    })
+                    assert incomplete.status_code == 201, incomplete.text
+                    resumed_id = incomplete.json()["run_id"]
+                    approval_id = await pending_approval(resumed_id)
+                async with main.lifespan(main.app):
+                    assert (await client.post(f"/approvals/{approval_id}", headers=signed(),
+                                              json={"decision": "approved"})).status_code == 200
+                    result = await terminal(client, resumed_id)
+                    assert result.count("event: tool.completed") == 1
+                    assert "run.completed" in result and "provider_usage_summary" in result
+                    summary = json.loads(await pool.fetchval(
+                        "SELECT provider_usage_summary FROM runtime.runs WHERE id=$1", resumed_id,
+                    ))
+                    assert summary == {"input": {"status": "partial", "known_tokens": 12},
+                                       "output": {"status": "partial", "known_tokens": 5}}
+                    assert await pool.fetchval(
+                        "SELECT sum(runs) FROM runtime.byok_usage_daily WHERE workspace_id=$1::uuid", workspace,
+                    ) == 3
         finally:
             await pool.execute("UPDATE runtime.admission_control SET accepting=$1,billing_safe=$2",
                                switches["accepting"], switches["billing_safe"])
