@@ -101,9 +101,12 @@ export function getServerSavedGraphsSnapshot(): WorkflowSpec[] {
 }
 
 export function saveGraphs(graphs: WorkflowSpec[]): boolean {
-  if (!writeJson(GRAPHS_KEY, graphs)) return false;
-  const raw = JSON.stringify(graphs);
-  graphsCache = { raw, value: graphs };
+  const safe = graphs.map((graph) => workflowSchema.safeParse(graph));
+  if (safe.some((graph) => !graph.success)) return false;
+  const value = safe.flatMap((graph) => graph.success ? [graph.data] : []);
+  if (!writeJson(GRAPHS_KEY, value)) return false;
+  const raw = JSON.stringify(value);
+  graphsCache = { raw, value };
   window.dispatchEvent(new Event(GRAPHS_CHANGE_EVENT));
   return true;
 }
@@ -125,13 +128,14 @@ export function getServerGraphDraftSnapshot(): WorkflowSpec | null {
 }
 
 export function saveGraphDraft(graph: WorkflowSpec): boolean {
-  if (!writeJson(GRAPH_DRAFT_KEY, graph)) return false;
-  graphDraftCache = { raw: JSON.stringify(graph), value: graph };
+  const safe = workflowSchema.safeParse(graph);
+  if (!safe.success || !writeJson(GRAPH_DRAFT_KEY, safe.data)) return false;
+  graphDraftCache = { raw: JSON.stringify(safe.data), value: safe.data };
   return true;
 }
 
 export function exportBundle(graphs: WorkflowSpec[]): string {
-  return JSON.stringify({ version: 1, graphs }, null, 2);
+  return JSON.stringify({ version: 1, graphs: graphs.map((graph) => workflowSchema.parse(graph)) }, null, 2);
 }
 
 export type ImportResult =

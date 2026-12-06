@@ -107,6 +107,16 @@ export const workflowEdgeSchema = z.object({
   label: z.string().max(40).optional(),
 });
 
+const inferencePreferenceSchema = z.object({
+  funding_mode: z.enum(["hosted_free", "byok"]),
+  provider_id: z.enum(["openai", "groq", "openrouter"]).optional(),
+  model_id: z.string().regex(/^[A-Za-z0-9_.:/-]{1,120}$/).optional(),
+}).refine((value) => Boolean(value.provider_id) === Boolean(value.model_id), {
+  message: "Choose both a provider and a model.",
+});
+
+export type InferencePreference = z.infer<typeof inferencePreferenceSchema>;
+
 export const workflowSchema = z.object({
   id: z.string().min(1).max(64),
   // Lenient: the header field must survive being cleared mid-edit; the
@@ -117,6 +127,7 @@ export const workflowSchema = z.object({
   edges: z.array(workflowEdgeSchema),
   createdAt: z.string().default(""),
   updatedAt: z.string().default(""),
+  inferencePreference: inferencePreferenceSchema.optional(),
 });
 
 export type WorkflowNode = z.infer<typeof workflowNodeSchema>;

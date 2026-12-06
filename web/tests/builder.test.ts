@@ -13,6 +13,7 @@ import {
   type WorkflowNode,
 } from "@/lib/builder/schema";
 import { TEMPLATE_WORKFLOW } from "@/lib/builder/templates";
+import { exportBundle, importBundle } from "@/lib/builder/store";
 
 function node(
   id: string,
@@ -283,6 +284,20 @@ describe("runtime payloads", () => {
 });
 
 describe("bundle import", () => {
+  it("round-trips portable funding without exporting a connection or consent", () => {
+    const preference = { funding_mode: "byok", provider_id: "openai", model_id: "fixture" } as const;
+    const text = exportBundle([{ ...TEMPLATE_WORKFLOW, inferencePreference: {
+      ...preference, ...{ connection_id: "private-binding", generation: 17, consent: true, api_key: "canary" },
+    } }]);
+    expect(text).not.toMatch(/private-binding|generation|consent|canary/);
+    const imported = importBundle(text, { graphs: [] });
+    expect(imported.ok && imported.graphs[0].inferencePreference).toEqual(preference);
+    expect(importBundle(text.replace('"openai"', '"unapproved"'), { graphs: [] }).ok).toBe(false);
+    const unresolved = exportBundle([{ ...TEMPLATE_WORKFLOW, inferencePreference: { funding_mode: "byok" } }]);
+    expect(importBundle(unresolved, { graphs: [] })).toMatchObject({
+      ok: true, graphs: [{ inferencePreference: { funding_mode: "byok" } }],
+    });
+  });
   it("round-trips a versioned bundle (graphs carry their agent cards)", () => {
     const text = JSON.stringify({
       version: 1,
