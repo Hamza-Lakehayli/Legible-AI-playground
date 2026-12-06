@@ -77,15 +77,36 @@ def test_funding_scope_applies_to_new_signed_admissions(monkeypatch, scope, mode
     assert len(pool.connection.usage) == (status == 201)
 
 
-def test_static_eligibility_excludes_missing_hosted_price_before_admission():
-    settings = Settings(provider_routes=[fixture_route(tariff="verified_paid")],
-                        hosted_provider_keys={"openai": CANARY})
+@pytest.mark.parametrize("fault", ["missing_price", "missing_key", "zero_cap", "small_cap", "ceiling", "capacity"])
+def test_static_eligibility_excludes_unusable_hosted_routes_before_admission(monkeypatch, fault):
+    tariff = fixture_route(tariff="verified_paid")
+    rates = dict(input_microusd_per_million=100000, output_microusd_per_million=200000,
+                 max_billable_input_tokens=8192, max_billable_output_tokens=1000)
+    if fault == "ceiling":
+        rates["max_billable_output_tokens"] = 999
+    if fault == "capacity":
+        tariff["tokens_per_minute"] = 9000
+    key, pool = Ed25519PrivateKey.generate(), _Pool()
+    settings = Settings(
+        runtime_token_public_key=_b64(key.public_key().public_bytes_raw()), provider_routes=[tariff],
+        hosted_provider_keys={} if fault == "missing_key" else {"openai": CANARY},
+        hosted_model_rates={} if fault == "missing_price" else {"openai:fixture-chat": rates},
+        hosted_run_budget_microusd={"zero_cap": 0, "small_cap": 10}.get(fault, 10_000),
+        hosted_workspace_month_budget_microusd=10_000, hosted_global_month_budget_microusd=10_000,
+    )
     assert not approved_routes(settings, "hosted_free")
     assert approved_routes(settings, "byok")
-    with pytest.raises(model_requests.ProviderUnavailable):
-        asyncio.run(provider_routing.pin_selection(
-            None, settings, {}, "hosted_free", None, tools=False,
-        ))
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
+    monkeypatch.setattr(runs, "get_settings", lambda: settings)
+    monkeypatch.setattr(provider_connections, "get_settings", lambda: settings)
+    client = TestClient(main.app)
+    assert client.get("/provider-catalog").json() == {"routes": []}
+    response = client.post("/runs", headers=_auth(_token(key, str(uuid4()))), json={
+        "input": "fixture", "funding_mode": "hosted_free",
+        "model_selection": {"provider_id": "openai", "model_id": "fixture-chat"},
+    })
+    assert response.status_code == 422 and not pool.connection.usage
 
 
 def test_gateway_is_pinned_and_unknown_or_expired_routes_stay_disabled():
@@ -102,7 +123,8 @@ def test_gateway_is_pinned_and_unknown_or_expired_routes_stay_disabled():
         {"tariff": "unknown"}, {"no_billable_overflow": False}, {"status": "disabled"},
         {"expires_at": datetime.now(timezone.utc) - timedelta(seconds=1)},
     ]:
-        assert not approved_routes(Settings(provider_routes=[{**fixture_route(), **invalid}]), "hosted_free")
+        assert not approved_routes(Settings(provider_routes=[{**fixture_route(), **invalid}],
+                                            hosted_provider_keys={"openai": CANARY}), "hosted_free")
     assert not approved_routes(Settings(provider_routes=[fixture_route(), fixture_route()]), "byok")
 
 

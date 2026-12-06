@@ -34,6 +34,28 @@ class ModelResponse(TypedDict):
     _trace: dict
 
 
+@dataclass(frozen=True)
+class Price:
+    input_microusd_per_million: int
+    output_microusd_per_million: int
+    max_billable_input_tokens: int
+    max_billable_output_tokens: int
+
+    def __post_init__(self):
+        if (any(type(value) is not int or not 0 <= value <= 10**9 for value in vars(self).values())
+                or not self.max_billable_input_tokens or not self.max_billable_output_tokens):
+            raise ValueError("Unsupported rate configuration")
+
+    def cost(self, input_tokens, output_tokens):
+        scale = 1_000_000
+        return (input_tokens * self.input_microusd_per_million + output_tokens * self.output_microusd_per_million
+                + scale - 1) // scale
+
+    @property
+    def maximum(self):
+        return self.cost(self.max_billable_input_tokens, self.max_billable_output_tokens)
+
+
 class Route(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     provider_id: Provider
@@ -74,14 +96,45 @@ class Route(BaseModel):
             return False
         if funding == "hosted_free":
             priced = self.tariff == "verified_paid" or self.tariff == "verified_zero" and self.no_billable_overflow
-            return priced and bool(self.quota_scope and self.requests_per_minute and self.tokens_per_minute
+            required = self.max_input_tokens + self.max_output_tokens
+            feasible = all(limit == 0 or required <= limit for limit in (
+                self.tokens_per_minute, self.tokens_per_day, self.tokens_per_month, self.model_tokens_per_day,
+            ))
+            return priced and feasible and bool(self.quota_scope and self.requests_per_minute and self.tokens_per_minute
                                    and self.requests_per_day and self.tokens_per_day)
         return True
 
     def public(self, funding: Funding) -> dict:
         return {"provider_id": self.provider_id, "model_id": self.model_id, "funding_mode": funding,
                 "tools": self.supports_tools, "disclosure": self.disclosure,
-                "upstream": self.serving_name, "protocol": "openai_chat"}
+                 "upstream": self.serving_name, "protocol": "openai_chat"}
+
+
+def hosted_price(settings, model, route=None):
+    if route and route.tariff == "verified_zero" and route.no_billable_overflow:
+        return Price(0, 0, route.max_input_tokens, route.max_output_tokens), ()
+    if route and route.tariff != "verified_paid":
+        raise ValueError("Unsupported hosted tariff")
+    price = Price(**settings.hosted_model_rates[route.key if route else model])
+    if route and (price.max_billable_input_tokens, price.max_billable_output_tokens) != (
+        route.max_input_tokens, route.max_output_tokens,
+    ):
+        raise ValueError("Price does not match route limits")
+    limits = (settings.hosted_run_budget_microusd, settings.hosted_workspace_month_budget_microusd,
+              settings.hosted_global_month_budget_microusd)
+    if not price.maximum or not all(0 < limit <= 10**15 for limit in limits):
+        raise ValueError("Unsupported hosted rates or budgets")
+    return price, limits
+
+
+def _hosted_configured(settings, route):
+    if not settings.hosted_provider_keys.get(route.provider_id):
+        return False
+    try:
+        price, limits = hosted_price(settings, route.model_id, route)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    return not limits or price.maximum <= min(limits)
 
 
 def approved_routes(settings, funding: Funding) -> list[Route]:
@@ -96,7 +149,8 @@ def approved_routes(settings, funding: Funding) -> list[Route]:
         if route.key in routes:
             duplicates.add(route.key)
         routes[route.key] = route
-    return sorted((r for key, r in routes.items() if key not in duplicates and r.eligible(funding)),
+    return sorted((r for key, r in routes.items() if key not in duplicates and r.eligible(funding)
+                   and (funding != "hosted_free" or _hosted_configured(settings, r))),
                   key=lambda route: (route.priority, route.key))
 
 
