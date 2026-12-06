@@ -1,8 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
-import { createRunClient, RunCapacityError, RunCreationUncertain } from "../lib/run-client";
+import { createRunClient, responseError, RunCapacityError, RunCreationUncertain } from "../lib/run-client";
 import { watchRunStream } from "../lib/run-stream";
 
 const token = () => ({ token: "test-only", expiresAt: Date.now() / 1000 + 300, runtimeUrl: "http://runtime.test" });
+
+it("explains recognized guardrail categories without echoing upstream diagnostics", async () => {
+  const blocked = (category: unknown) => Response.json({
+    detail: { code: "guardrail_blocked", category, message: "synthetic-canary@example.test" },
+  }, { status: 422 });
+  expect(await responseError(blocked("email"))).toContain("[EMAIL]");
+  expect(await responseError(blocked("scan_limit"))).toContain("Shorten");
+  expect(await responseError(blocked("synthetic-canary@example.test")))
+    .toBe("A guardrail blocked the request. Remove sensitive values and try again.");
+  expect(await responseError(new Response("not JSON", { status: 503 }))).toBe("Request failed (503).");
+});
 
 describe("runtime client", () => {
   it("checks connectivity without minting a token or creating runs", async () => {

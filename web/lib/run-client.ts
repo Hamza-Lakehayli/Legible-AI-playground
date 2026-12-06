@@ -1,3 +1,5 @@
+import { guardrailBlockedMessage } from "./guardrail-labels";
+
 export type ConnectionState = "idle" | "checking" | "reachable" | "unreachable" | "uncertain";
 export type RuntimeToken = { token: string; runtimeUrl: string; expiresAt: number };
 
@@ -6,6 +8,7 @@ export const LAST_WORKFLOW_SOURCE_RUN = "legible.lastWorkflowSourceRun";
 export async function responseError(response: Response): Promise<string> {
   try {
     const body = await response.json();
+    if (body?.detail?.code === "guardrail_blocked") return guardrailBlockedMessage(body.detail.category);
     const message = body?.error ?? body?.detail?.message ?? body?.detail;
     if (typeof message === "string") return message;
   } catch {
@@ -125,8 +128,9 @@ export function createRunClient(request: typeof fetch = fetch) {
       }
       if (!response.ok) {
         if (response.status === 503) {
-          const body = await response.json().catch(() => null);
+          const body = await response.clone().json().catch(() => null);
           if (body?.detail?.code === "run_capacity") throw new RunCapacityError();
+          if (body?.detail?.code === "admissions_paused") throw new Error(await responseError(response));
         }
         if (response.status >= 500) throw new RunCreationUncertain();
         throw new Error(await responseError(response));
