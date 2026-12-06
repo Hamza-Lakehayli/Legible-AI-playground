@@ -253,16 +253,16 @@ export function ScopesPreview({ className }: { className?: string }) {
     <PanelFrame title="consulting / packages" className={className}>
       <ul className="divide-y divide-line">
         {packages.map((p) => (
-          <li key={p.name} className="flex items-center gap-3 px-4 py-3">
-            <span className="w-28 text-sm font-medium text-ink">{p.name}</span>
+          <li key={p.name} className="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-3 gap-y-1 px-4 py-3 sm:grid-cols-[7rem_6rem_minmax(0,1fr)]">
+            <span className="text-sm font-medium text-ink">{p.name}</span>
             <span className="font-mono text-xs text-accent-ink">{p.price}</span>
-            <span className="ml-auto truncate text-[12px] text-muted">{p.detail}</span>
+            <span className="col-span-2 text-xs/5 text-muted sm:col-span-1">{p.detail}</span>
           </li>
         ))}
       </ul>
       <div className="border-t border-line px-4 py-2">
         <p className="font-mono text-[11px] text-muted">
-          one-off checkout · test mode in this showcase · booking link after payment
+          Example scopes and prices in USD · not a quote
         </p>
       </div>
     </PanelFrame>

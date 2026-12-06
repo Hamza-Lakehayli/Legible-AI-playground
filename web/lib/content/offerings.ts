@@ -33,7 +33,7 @@ export type Offering = {
   /** Home page placement: wide feature row, split row, or compact list only. */
   featured?: "wide" | "split";
   order: number;
-  /** Playground demo id, or null for consulting (checkout instead). */
+  /** Example identifier retained in seeded content; may describe an illustration. */
   demo: string | null;
   howItWorks: HowItWorksStep[];
   tech: { label: string; value: string }[];
@@ -150,7 +150,7 @@ export const offerings: Offering[] = [
     problem:
       "MCP tools get glued onto agents without anyone reading the schema — then the agent reads it for you, badly. When the contract is opaque, debugging a failed call means guessing.",
     approach:
-      "Each demo server is deliberately small: one resource domain, typed tools, explicit errors. The explorer generates its input form from the server's own JSON schema, so the UI cannot drift from the contract. Request, response, and timing are all visible after every call.",
+      "This example shows a small server with typed tools and explicit errors. A tool explorer could generate input forms from the server's JSON schema and display request, response, and timing.",
     preview: "workbench",
     featured: "split",
     order: 3,
@@ -195,7 +195,7 @@ export const offerings: Offering[] = [
     problem:
       "Multi-agent systems fail quietly. A worker returns nonsense, the supervisor absorbs it, and three more steps run on top of the garbage before anyone looks. Without a legible delegation trace, orchestration is unaccountable.",
     approach:
-      "One supervisor routes tasks to typed workers over shared state. Every delegation, result, and hand-off is an event with a sequence number — the trace you watch live is the trace you can replay later, event for event.",
+      "In this pattern, one supervisor routes tasks to typed workers over shared state. Sequence numbers let a recorded trace show delegations, results, and hand-offs in order.",
     preview: "trace",
     order: 4,
     demo: "multi-agent",
@@ -212,12 +212,12 @@ export const offerings: Offering[] = [
       {
         title: "Workers execute",
         detail:
-          "Workers run their piece — model steps and mock tools — under the same caps as any other demo.",
+          "Workers execute their assigned model and tool steps within a shared budget.",
       },
       {
         title: "Aggregate and persist",
         detail:
-          "The supervisor combines results; the full delegation tree is stored so the run can be replayed from the dashboard.",
+          "The supervisor combines results. A persisted delegation tree can support replay.",
       },
     ],
     tech: [
@@ -238,7 +238,7 @@ export const offerings: Offering[] = [
     problem:
       "System prompts grow until nobody knows which sentence earns its tokens. Without a side-by-side, 'the prompt needed updating' is folklore repeated until it becomes policy.",
     approach:
-      "A skill is a versioned instruction bundle with a declared scope and sample inputs. The demo executes the run twice — once with the skill, once without — and puts the two outputs side by side with a short explanation of what changed.",
+      "A skill is a versioned instruction bundle with a declared scope. To evaluate it, run the same input with and without the skill and compare the outputs side by side.",
     preview: "compare",
     order: 5,
     demo: "skills",
@@ -274,11 +274,11 @@ export const offerings: Offering[] = [
     title: "Automations",
     headline: "Event in, steps out, human at the gate.",
     summary:
-      "A simulated trigger starts a real workflow — model steps and mock side effects — with an approval gate before anything consequential.",
+      "An illustrated workflow starts from a support-ticket event and pauses for approval before sending a reply.",
     problem:
       "Automations that never pause are just scripts with worse observability. The interesting question isn't whether steps can run; it's who gets to stop them, and whether the answer is visible.",
     approach:
-      "Trigger, steps, gate, result — each stage is an event in one trace. The demo fires a fake support-ticket webhook and walks it through triage and drafting with real model calls, then stops at an approval gate before any send. Motion only where a step actually changes state.",
+      "Record the trigger, steps, approval, and result in one trace. In this example, a support ticket goes through triage and drafting before a person decides whether to send the reply.",
     preview: "workflow",
     order: 6,
     demo: "automations",
@@ -315,11 +315,11 @@ export const offerings: Offering[] = [
     title: "Consulting",
     headline: "Audit, architecture, or a build sprint.",
     summary:
-      "Three packages with written scopes: what you get, what it costs, and what it deliberately does not include.",
+      "Three examples of how an AI engineering engagement can be scoped. Prices and timelines are illustrative.",
     problem:
       "Most AI consulting sells hours against a vague outcome. Scopes of work are more honest: a named deliverable, a timeframe, and boundaries everyone agreed to in writing.",
     approach:
-      "Every package ships as a document first: outcome, deliverables, timeframe, boundaries. A one-off checkout reserves the slot — test mode in this showcase, so no real money moves — and the booking link appears once the order is recorded.",
+      "Agree on the outcome, deliverables, timeline, and boundaries in writing before booking. The examples below show what that scope might cover.",
     preview: "scopes",
     order: 7,
     demo: null,
@@ -329,12 +329,12 @@ export const offerings: Offering[] = [
         detail: "Audit, architecture review, or a build sprint — each with its written scope on the page.",
       },
       {
-        title: "Reserve with a one-off checkout",
-        detail: "A single payment creates an order; no subscription, no upsells.",
+        title: "Agree on a written scope",
+        detail: "Confirm what will be delivered, when it will be ready, and what is outside the engagement.",
       },
       {
         title: "Book the kickoff",
-        detail: "The booking link unlocks once the order is recorded.",
+        detail: "If the engagement is accepted, arrange a kickoff directly with the consultant.",
       },
       {
         title: "Work to the scope",
@@ -343,7 +343,6 @@ export const offerings: Offering[] = [
     ],
     tech: [
       { label: "Packages", value: "audit · architecture review · build sprint" },
-      { label: "Billing", value: "one-off checkout, order record, booking link" },
       { label: "Scope", value: "outcome, deliverables, timeframe, boundaries — in writing" },
     ],
     related: ["governed-agents", "mcp-servers"],

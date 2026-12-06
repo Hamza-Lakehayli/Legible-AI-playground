@@ -5,7 +5,6 @@ import { Suspense } from "react";
 import { ArrowRight } from "lucide-react";
 import { ConsolePreview } from "@/components/marketing/console-preview";
 import { OfferingPreview } from "@/components/marketing/previews";
-import { ButtonLink } from "@/components/ui/button";
 import { PlaygroundEntryLink } from "@/components/transitions/playground-entry-link";
 import { Container, Section } from "@/components/ui/layout";
 import { site } from "@/lib/site";
@@ -65,6 +64,8 @@ async function OfferingContent({ params }: Params) {
   const related = (await getOfferings()).filter((o) =>
     offering.related.includes(o.slug),
   );
+  const isConsulting = offering.kind === "consulting";
+  const isRefundExample = offering.slug === "governed-agents";
 
   const jsonLd = {
     "@context": "https://schema.org",
@@ -88,7 +89,7 @@ async function OfferingContent({ params }: Params) {
             <ol className="flex items-center gap-2">
               <li>
                 <Link href="/offerings" className="underline-offset-4 hover:text-ink hover:underline">
-                  Work
+                  Examples
                 </Link>
               </li>
               <li aria-hidden>/</li>
@@ -112,9 +113,12 @@ async function OfferingContent({ params }: Params) {
           ) : (
             <OfferingPreview preview={offering.preview} />
           )}
-          <p className="mt-3 text-center font-mono text-[11px] text-muted">
-            interface preview — the real surface lives in the playground
-          </p>
+          {!isConsulting && (
+            <p className="mt-3 text-center text-xs text-muted">
+              {isRefundExample ? "Sample trace from the refund workflow" :
+                "Illustrated pattern · not a separate runnable workflow"}
+            </p>
+          )}
         </div>
       </Container>
 
@@ -171,22 +175,19 @@ async function OfferingContent({ params }: Params) {
           <div className="grid items-center gap-6 rounded-panel border border-accent/30 bg-accent-soft/50 p-6 md:grid-cols-[1fr_auto] md:p-8">
             <div>
               <h2 className="text-xl font-semibold tracking-tight">
-                {offering.demo ? "Try it in the playground" : "Reserve a package"}
+                {isConsulting ? "Not accepting bookings" :
+                  isRefundExample ? "Try the refund workflow" : "Try a runnable example"}
               </h2>
               <p className="mt-1 text-sm/6 text-muted">
-                {offering.demo
-                  ? "Live runs require an account and use mock tools only."
-                  : "One-off checkout in test mode — the booking link appears once the order is recorded."}
+                {isConsulting ? "The scopes above are examples. No bookings or payments are taken here." :
+                  "Explore the refund canvas without an account. Sign in to run it with sample data."}
               </p>
             </div>
-            {offering.demo ? (
+            {!isConsulting && (
               <PlaygroundEntryLink variant="secondary">
-                Open Playground <ArrowRight className="size-4" aria-hidden />
+                {isRefundExample ? "Open refund workflow" : "Explore the refund example"}
+                <ArrowRight className="size-4" aria-hidden />
               </PlaygroundEntryLink>
-            ) : (
-              <ButtonLink href="/pricing" variant="secondary">
-                See packages <ArrowRight className="size-4" aria-hidden />
-              </ButtonLink>
             )}
           </div>
         </Container>
