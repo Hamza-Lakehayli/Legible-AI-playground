@@ -1,6 +1,7 @@
 """Bounded model I/O only. Tool execution and approval waits never retry here."""
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from typing import Any
@@ -10,6 +11,7 @@ import httpx
 from langchain_core.runnables import RunnableLambda
 
 from .config import get_settings
+from .guardrails import MAX_BYTES, GuardrailBlocked, checked, current_guardrails
 
 
 class ModelRequestError(RuntimeError):
@@ -29,6 +31,71 @@ WAIT_EXTENSION_SECONDS = 300
 model_wait_control: ContextVar[Callable[[str, str], Awaitable[str | None]] | None] = ContextVar(
     "model_wait_control", default=None,
 )
+
+
+def _tool_calls(raw, stage):
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > 64:
+        raise ValueError("Invalid model tool calls")
+    calls = []
+    for call in raw:
+        function = call["function"]
+        arguments = function.get("arguments", "{}")
+        if isinstance(arguments, str):
+            try:
+                parsed = json.loads(arguments)
+            except (ValueError, RecursionError):
+                # Preserve the loop's invalid-arguments behavior without retaining raw malformed text.
+                checked(arguments, stage)
+                parsed = {"invalid_arguments": True}
+        else:
+            parsed = arguments
+        name, call_id = function["name"], call["id"]
+        if not isinstance(name, str) or not isinstance(call_id, str):
+            raise ValueError("Invalid model tool call identifiers")
+        calls.append({
+            "id": checked(call_id, stage), "type": "function",
+            "function": {"name": checked(name, stage), "arguments": json.dumps(checked(parsed, stage))},
+        })
+    return calls
+
+
+def _safe_message(raw: dict, stage: str, *, provider_response: bool = False) -> dict:
+    message = {}
+    if "role" in raw or (provider_response and raw.get("tool_calls")):
+        role = "assistant" if provider_response else raw["role"]
+        if role not in ("assistant", "system", "user", "tool"):
+            raise ValueError("Invalid model message role")
+        message["role"] = role
+    if "content" in raw:
+        content = raw["content"]
+        if content is not None and not isinstance(content, str):
+            raise ValueError("Invalid model message content")
+        message["content"] = checked(content, stage, free_text=lambda _: True)
+    if "tool_calls" in raw:
+        message["tool_calls"] = _tool_calls(raw["tool_calls"], stage)
+    if "tool_call_id" in raw and not provider_response:
+        message["tool_call_id"] = checked(raw["tool_call_id"], stage)
+    return message
+
+
+def _block_model_size(stage):
+    guard = current_guardrails()
+    if guard:
+        guard.record(stage, "scan_limit", "bounded-scan", "blocked")
+    raise GuardrailBlocked("scan_limit")
+
+
+async def _bounded_reply(response):
+    if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+        _block_model_size("model_output")
+    data = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(data) + len(chunk) > MAX_BYTES:
+            _block_model_size("model_output")
+        data.extend(chunk)
+    return data
 
 
 async def _request_with_budget(body: dict[str, Any], *, extension: float = 0) -> dict:
@@ -59,13 +126,20 @@ async def _request_with_budget(body: dict[str, Any], *, extension: float = 0) ->
                         # connects successfully but never returns a response.
                         attempt_budget = min(remaining, budget / 2) if index == 0 and len(models) == 2 else remaining
                         async with asyncio.timeout(attempt_budget):
-                            response = await client.post(
+                            messages = [_safe_message(message, "model_input") for message in body["messages"]]
+                            payload = {**body, "model": model, "messages": messages}
+                            if len(json.dumps(payload, ensure_ascii=False).encode()) > MAX_BYTES:
+                                _block_model_size("model_input")
+                            async with client.stream(
+                                "POST",
                                 f"{settings.nvidia_base_url.rstrip('/')}/chat/completions",
-                                headers={"Authorization": f"Bearer {settings.nvidia_api_key}"},
-                                json={**body, "model": model},
+                                headers={"Authorization": f"Bearer {settings.nvidia_api_key}",
+                                         "Accept-Encoding": "identity"},
+                                json=payload,
                                 timeout=attempt_budget,
-                            )
-                        response.raise_for_status()
+                            ) as response:
+                                response.raise_for_status()
+                                data = await _bounded_reply(response)
                     except httpx.HTTPStatusError as exc:
                         status = exc.response.status_code
                         reason = f"HTTP {status}"
@@ -75,11 +149,16 @@ async def _request_with_budget(body: dict[str, Any], *, extension: float = 0) ->
                         retryable = True
                     else:
                         try:
-                            result = response.json()
-                            message = result["choices"][0]["message"]
-                            if not isinstance(message, dict):
+                            result = json.loads(data)
+                            raw = result["choices"][0]["message"]
+                            if not isinstance(raw, dict):
                                 raise TypeError
-                        except (ValueError, TypeError, KeyError, IndexError):
+                            message = _safe_message(raw, "model_output", provider_response=True)
+                            served = result.get("model")
+                            served = checked(served, "model_output") if isinstance(served, str) else None
+                        except GuardrailBlocked:
+                            raise
+                        except (ValueError, TypeError, KeyError, IndexError, RecursionError, AttributeError):
                             reason = "invalid model response"
                         else:
                             content = message.get("content")
@@ -87,8 +166,13 @@ async def _request_with_budget(body: dict[str, Any], *, extension: float = 0) ->
                             if (isinstance(content, str) and content.strip()) or (
                                 body.get("tools") and isinstance(calls, list) and calls
                             ):
-                                served = result.get("model")
-                                return {**result, "_trace": {
+                                usage = result.get("usage")
+                                usage = {
+                                    key: usage[key] for key in ("prompt_tokens", "completion_tokens")
+                                    if isinstance(usage, dict) and type(usage.get(key)) is int
+                                    and 0 <= usage[key] <= 2**31 - 1
+                                }
+                                return {"choices": [{"message": message}], "usage": usage, "_trace": {
                                     "model": served if isinstance(served, str) and served else model,
                                     "attempts": attempts,
                                 }}
@@ -107,8 +191,6 @@ async def _request_with_budget(body: dict[str, Any], *, extension: float = 0) ->
     raise ModelRequestError("Model request could not be completed.", attempts)
 
 
-# Keep the provider's raw tool-call and usage fields (including invalid tool
-# arguments, which the governed loop reports) at the LangChain boundary.
 _model_request = RunnableLambda(_request_with_budget, name="nvidia_chat_completion")
 
 

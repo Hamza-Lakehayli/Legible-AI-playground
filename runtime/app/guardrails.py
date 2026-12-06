@@ -21,8 +21,8 @@ _PATTERNS = (
         r"|ghp_[a-zA-Z0-9]{30,}|github_pat_[a-zA-Z0-9_]{30,})"
     )),
     ("card", "payment-card", re.compile(
-        r"(?<![\d+])(?<![\d+][ -])\d(?:[ -]?\d){12,18}(?![ -]?\d)"
-    , re.ASCII)),
+        r"(?<![\d+])(?<![\d+][ -])\d(?:[ -]?\d){12,18}(?![ -]?\d)", re.ASCII,
+    )),
     ("email", "email-address", re.compile(
         r"(?<![\w.!#$%&'*+/=?^`{|}~-])[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}"
         r"@[a-z0-9](?:[a-z0-9-]{0,62}\.[a-z0-9]){1,8}[a-z0-9-]{0,62}(?![\w-])",
@@ -127,10 +127,16 @@ class Guardrails:
             raise
 
     def _scan_text(self, text, stage, can_redact):
-        # Common prose without these anchors cannot match any of the rules.
-        if not any(c in text for c in ("@", "+", "-", "_")) and not re.search(r"\d(?:[ -]?\d){12}", text):
-            return text
+        possible = {
+            "secret": "-" in text or "_" in text,
+            "email": "@" in text,
+            "phone": "+" in text,
+            "card": re.search(r"[0-9]", text) is not None,
+        }
         for category, rule, pattern in _PATTERNS:
+            if not possible[category]:
+                continue
+
             def apply(match):
                 if category == "card" and not _valid_card(match[0]):
                     return match[0]
@@ -172,3 +178,17 @@ def current_guardrails() -> Guardrails | None:
 def checked(value, stage, *, free_text=None):
     guardrails = current_guardrails()
     return guardrails.scan(value, stage, free_text=free_text) if guardrails else value
+
+
+def free_workflow_text(path: Path) -> bool:
+    if path in (("input",), ("graph", "name")):
+        return True
+    if path[:1] == ("spec",) or path[:1] == ("agents",):
+        return len(path) == (2 if path[0] == "spec" else 3) and path[-1] in {
+            "name", "description", "system_prompt",
+        }
+    if path[:2] != ("graph", "nodes"):
+        return False
+    return (len(path) == 4 and path[-1] == "label") or (
+        len(path) == 5 and path[3] == "config" and path[-1] in ("input", "prompt")
+    )

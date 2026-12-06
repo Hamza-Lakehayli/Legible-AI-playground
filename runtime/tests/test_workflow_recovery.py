@@ -23,7 +23,7 @@ from tests.test_runs import _async_value, _auth, _b64, _no_op, _source_token, _t
     ("tool", "approve after restart"), ("agent", "decision before restart"),
     ("tool", "reject"), ("tool", "edit"), ("agent", "expiry"),
     ("agent", "consecutive waits"), ("tool", "invalid version"),
-    ("tool", "worker lost after commit"),
+    ("tool", "worker lost after commit"), ("tool", "workspace floor"), ("agent", "workspace floor"),
 ])
 def test_restart_recovers_workflow_approvals(monkeypatch, kind, case):
     url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
@@ -45,6 +45,11 @@ def test_restart_recovers_workflow_approvals(monkeypatch, kind, case):
         tool_calls = 2 if case == "consecutive waits" else 1
         live_model_entered, release_live_model = asyncio.Event(), asyncio.Event()
         arguments = {"order_id": "4821", "amount": "1.00" if case == "edit" else "49.90"}
+        workspace_floor = case == "workspace floor"
+        if workspace_floor:
+            await pool.execute(
+                """INSERT INTO runtime.workspace_guardrails VALUES ($1, 'block', true, 1)""", workspace,
+            )
 
         async def model(messages, **kwargs):
             if messages[1]["content"] == "live worker":
@@ -73,7 +78,8 @@ def test_restart_recovers_workflow_approvals(monkeypatch, kind, case):
         monkeypatch.setattr(governed_agent, "_request_completion", model)
         action = (
             _node("action", "agent", agentId="refund") if kind == "agent" else
-            _node("action", "tool", tool="orders.refund", approval="ask", arguments=arguments)
+            _node("action", "tool", tool="orders.refund",
+                  approval="auto" if workspace_floor else "ask", arguments=arguments)
         )
         graph = _graph([_node("start", "start"), action, _node("end", "end")],
                        [_edge("start", "action"), _edge("action", "end")])
@@ -106,7 +112,9 @@ def test_restart_recovers_workflow_approvals(monkeypatch, kind, case):
                     started = await client.post("/runs", headers=start_headers, json={
                         "kind": "workflow", "input": "Refund order 4821.", "graph": graph.model_dump(),
                         "agents": {"refund": {"name": "Refund", "system_prompt": "Check the order.",
-                                              "tools": ["orders.refund"]}} if kind == "agent" else {},
+                                               "tools": ["orders.refund"],
+                                               "approval": {"orders.refund": "auto"} if workspace_floor else {},
+                                               }} if kind == "agent" else {},
                     })
                     assert started.status_code == 201, started.text
                     run_id = started.json()["run_id"]
@@ -122,6 +130,12 @@ def test_restart_recovers_workflow_approvals(monkeypatch, kind, case):
                         await pool.execute("UPDATE runtime.runs SET lease_until = clock_timestamp() WHERE id = $1", run_id)
                 if case == "invalid version":
                     await pool.execute("UPDATE runtime.workflow_checkpoints SET version = 2 WHERE run_id = $1", run_id)
+                if workspace_floor:
+                    await pool.execute(
+                        """UPDATE runtime.workspace_guardrails
+                           SET pii_mode = 'redact', require_refund_approval = false, revision = 2
+                           WHERE workspace_id = $1""", workspace,
+                    )
 
                 async with main.lifespan(main.app):
                     if case not in {"decision before restart", "invalid version", "worker lost after commit"}:
@@ -142,6 +156,12 @@ def test_restart_recovers_workflow_approvals(monkeypatch, kind, case):
                         assert (await decide(second)).status_code == 200
                     elif case == "reject":
                         assert (await decide(approval_id, "rejected")).status_code == 200
+                    elif workspace_floor:
+                        canary = "synthetic-approval@example.test"
+                        response = await decide(approval_id, "edited", arguments={"order_id": canary, "amount": "49.90"})
+                        assert response.status_code == 422 and canary not in response.text
+                        assert await pending(run_id) == approval_id
+                        assert (await decide(approval_id)).status_code == 200
                     elif case == "edit":
                         assert (await decide(approval_id, "edited", arguments={"order_id": "4821", "amount": "49.9"})).status_code == 422
                         assert (await decide(approval_id, "edited", arguments={"order_id": "4821", "amount": "49.90"})).status_code == 200
@@ -171,6 +191,12 @@ def test_restart_recovers_workflow_approvals(monkeypatch, kind, case):
                 assert sum(row["type"] == "approval.required" for row in rows) == tool_calls
                 expected_tools = tool_calls if expected == "completed" or case == "worker lost after commit" else 0
                 assert sum(row["type"] == "tool.completed" for row in rows) == expected_tools
+                if workspace_floor:
+                    findings = [json.loads(row["payload"]) for row in rows if row["type"] == "guardrail.applied"]
+                    assert {(event["action"], event["revision"]) for event in findings} == {
+                        ("approval_required", 1), ("blocked", 1),
+                    }
+                    assert "synthetic-approval@" not in repr(rows)
                 executions = await pool.fetch(
                     "SELECT result FROM runtime.workflow_tool_executions WHERE run_id = $1", run_id,
                 )
@@ -181,6 +207,7 @@ def test_restart_recovers_workflow_approvals(monkeypatch, kind, case):
                     assert approvals[0]["decided_by"] == (None if case == "expiry" else decision_actor)
                 assert len(model_requests) == (0 if kind == "tool" else 2 if expected == "completed" else 1)
         finally:
+            await pool.execute("DELETE FROM runtime.workspace_guardrails WHERE workspace_id = $1", workspace)
             await pool.execute("DELETE FROM runtime.runs WHERE workspace_id = $1", workspace)
             await pool.execute("DELETE FROM runtime.usage_daily WHERE workspace_id = $1", workspace)
             await pool.close()

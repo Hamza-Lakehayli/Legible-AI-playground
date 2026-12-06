@@ -100,7 +100,7 @@ class _Connection:
         if sql.startswith("SELECT pg_advisory_xact_lock"):
             return
         if sql.startswith("INSERT INTO runtime.runs"):
-            run_id, workspace_id, user_id, demo, model, owner = args
+            run_id, workspace_id, user_id, demo, model, owner, guardrail_policy = args
             self.runs[run_id] = {
                 "workspace_id": workspace_id,
                 "user_id": user_id,
@@ -108,6 +108,7 @@ class _Connection:
                 "status": "queued",
                 "model": model,
                 "worker_id": owner,
+                "guardrail_policy": guardrail_policy,
             }
         elif sql.startswith("INSERT INTO runtime.approvals"):
             approval_id, run_id, workspace_id, tool, arguments, expires_in = args
@@ -167,6 +168,8 @@ class _Connection:
 
     async def fetchval(self, query, *args):
         sql = " ".join(query.split())
+        if sql.startswith("SELECT guardrail_policy FROM runtime.runs"):
+            return self.runs.get(args[0], {}).get("guardrail_policy")
         if sql.startswith("SELECT r.id FROM runtime.runs"):
             approval = self.approvals.get(args[0])
             return approval["run_id"] if approval and approval["workspace_id"] == args[1] else None
@@ -215,13 +218,16 @@ class _Connection:
 
     async def fetchrow(self, query, *args):
         sql = " ".join(query.split())
+        if "FROM runtime.workspace_guardrails" in sql:
+            return None
         if "FROM runtime.event_stream_leases" in sql:
             return {"total": 0, "workspace": 0}
         if "FROM runtime.workflow_checkpoints" in sql:
             return None
-        if sql.startswith("SELECT status, worker_id FROM runtime.runs"):
+        if sql.startswith("SELECT status, worker_id, guardrail_policy FROM runtime.runs"):
             run = self.runs.get(args[0])
-            return {"status": run["status"], "worker_id": run.get("worker_id")} if run else None
+            return {"status": run["status"], "worker_id": run.get("worker_id"),
+                    "guardrail_policy": run.get("guardrail_policy")} if run else None
         if sql.startswith("SELECT utc_now::date"):
             return {"day": datetime.now(timezone.utc).date(), "retry_after": 5}
         if sql.startswith("INSERT INTO runtime.run_events"):

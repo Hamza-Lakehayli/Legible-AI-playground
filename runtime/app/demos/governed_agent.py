@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..config import get_settings
 from ..db import get_pool
+from ..guardrails import checked, current_guardrails
 
 EventWriter = Callable[[str, str, dict], Awaitable[dict]]
 StatusWriter = Callable[..., Awaitable[None]]
@@ -340,6 +341,13 @@ async def _invoke_tool(
     approval_writes: ApprovalWrites | None = None,
 ) -> dict:
     """Emit policy events, pause for approval when required, then run the mock."""
+    if policy not in ("allow", "ask"):
+        raise ValueError("Tool policy does not allow execution.")
+    arguments = checked(arguments, "tool_arguments")
+    guard = current_guardrails()
+    if guard and guard.policy.require_refund_approval and tool == "orders.refund" and policy == "allow":
+        policy = "ask"
+        guard.record("tool_policy", "approval", "refund-approval-floor", "approval_required")
     await emit(
         run_id,
         "tool.requested",
@@ -370,12 +378,13 @@ async def _invoke_tool(
         if decision in {"expired", "rejected"}:
             raise ToolRejected(decision)
         if decision == "edited":
-            arguments = validate_tool_arguments(tool, edited or {})
+            arguments = validate_tool_arguments(tool, checked(edited or {}, "approval"))
         elif decision != "approved":
             raise ValueError("Unknown approval decision")
         await set_status(run_id, "running")
 
-    result = _mock_tool_result(tool, arguments)
+    result = checked(_mock_tool_result(tool, arguments), "tool_output",
+                     free_text=lambda path: path in (("note",), ("message",)))
     await emit(
         run_id,
         "tool.completed",

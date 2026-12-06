@@ -18,7 +18,12 @@ from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .auth import verify_token
+from .auth import validate_scoped_grant, verify_token
+from .guardrails import (
+    BASELINE, GuardrailBlocked, Guardrails, Policy, current_guardrails, enforcement, free_workflow_text,
+)
+from langsmith import tracing_context
+from .workspace_policy import change_policy, policy_summary, read_policy
 from .builder import (
     AgentSpec,
     WorkflowContinuation,
@@ -160,8 +165,6 @@ def _claims_from_request(
     if claims.get("purpose", "run") != purpose:
         raise HTTPException(403, "credential is not authorized for this operation")
     if purpose != "run":
-        from .auth import validate_scoped_grant
-
         validate_scoped_grant(claims)
     return claims
 
@@ -226,7 +229,15 @@ async def _emit(run_id: str, event_type: str, payload: dict, *, owner: UUID | No
         async with conn.transaction():
             if owner is not None:
                 await _lock_owned_run(conn, run_id, owner)
+            await _write_findings(conn, run_id)
             return await _insert_event(conn, run_id, event_type, payload)
+
+
+async def _write_findings(conn, run_id, guardrails=None):
+    guardrails = guardrails or current_guardrails()
+    if guardrails:
+        for finding in guardrails.drain():
+            await _insert_event(conn, run_id, "guardrail.applied", finding)
 
 
 async def _reserve_admission(
@@ -276,6 +287,7 @@ async def _set_status(run_id: str, run_status: str, *, owner: UUID) -> None:
 
 
 async def _finish_locked(conn: Any, run_id: str, outcome: str, payload: dict) -> None:
+    await _write_findings(conn, run_id)
     await _insert_event(conn, run_id, f"run.{outcome}", payload)
     await conn.execute(
         """UPDATE runtime.runs SET status = $2, ended_at = now(),
@@ -363,6 +375,8 @@ async def reconcile_runs_periodically() -> None:
 def _failure_payload(exc: Exception) -> dict:
     from .model_requests import ModelRequestError
 
+    if isinstance(exc, GuardrailBlocked):
+        return {"code": "guardrail_blocked", "message": str(exc)}
     if isinstance(exc, ModelRequestError):
         return {"code": "model_error", "message": str(exc), "attempts": exc.attempts}
     return {"code": "runtime_error", "message": "The run could not be completed."}
@@ -383,11 +397,12 @@ async def _renew_lease(run_id: str, owner: UUID) -> None:
                 )
 
 
-async def _with_lease(worker, run_id: str, body, owner: UUID) -> None:
+async def _with_lease(worker, run_id: str, body, owner: UUID, policy: Policy) -> None:
     heartbeat = asyncio.create_task(_renew_lease(run_id, owner))
     token = model_wait_control.set(partial(_control_model_wait, run_id, owner))
     try:
-        await worker(run_id, body, owner=owner)
+        with enforcement(Guardrails(policy)), tracing_context(enabled=False):
+            await worker(run_id, body, owner=owner)
     finally:
         model_wait_control.reset(token)
         heartbeat.cancel()
@@ -500,6 +515,7 @@ async def _pause_workflow(run_id: str, snapshot: WorkflowContinuation, *, owner:
         async with conn.transaction():
             await _lock_owned_run(conn, run_id, owner)
             workspace = await conn.fetchval("SELECT workspace_id FROM runtime.runs WHERE id = $1", run_id)
+            await _write_findings(conn, run_id)
             expires_at = await _create_approval_locked(conn, run_id, str(workspace), payload)
             if not await save_checkpoint(conn, run_id, approval_id, expires_at, snapshot.model_dump(mode="json")):
                 raise RuntimeError("Could not save workflow approval checkpoint")
@@ -543,7 +559,7 @@ def _load_continuation(row: Any) -> WorkflowContinuation:
 
 
 async def _lock_workflow_wait(conn: Any, run_id: str, reconcile: bool):
-    run = await conn.fetchrow("SELECT status, worker_id FROM runtime.runs WHERE id = $1 FOR UPDATE", run_id)
+    run = await conn.fetchrow("SELECT status, worker_id, guardrail_policy FROM runtime.runs WHERE id = $1 FOR UPDATE", run_id)
     if not run or run["status"] in _TERMINAL:
         return None
     if run["status"] != "waiting" or run["worker_id"] is not None:
@@ -572,11 +588,22 @@ async def _lock_workflow_wait(conn: Any, run_id: str, reconcile: bool):
         if row["claimed_at"] is not None:
             raise InvalidWorkflowCheckpoint("Checkpoint has already been consumed")
         snapshot = _load_continuation(row)
+        pinned = run["guardrail_policy"]
+        try:
+            saved_policy = Policy(**snapshot.guardrail_policy) if snapshot.guardrail_policy is not None else None
+            run_policy = Policy(**json.loads(pinned)) if pinned is not None else None
+            if run_policy != saved_policy:
+                raise ValueError
+        except (ValueError, TypeError):
+            raise InvalidWorkflowCheckpoint("Checkpoint policy does not match the run") from None
         approval_status = row["status"]
         arguments = None
         if approval_status in {"edited", "approved"}:
             try:
                 arguments = validate_tool_arguments(snapshot.prepared.tool, json.loads(row["arguments"]))
+                Guardrails(Policy(**snapshot.guardrail_policy) if snapshot.guardrail_policy else BASELINE).scan(
+                    arguments, "approval",
+                )
             except (ValueError, TypeError) as exc:
                 raise InvalidWorkflowCheckpoint("Invalid saved approval arguments") from exc
         elif approval_status not in {"rejected", "expired", "pending"}:
@@ -628,7 +655,16 @@ async def _claim_workflow_resume(run_id: str, *, reconcile: bool = False):
                 run_id, prepared.execution_key,
             )
             if existing is None:
-                result = _mock_tool_result(prepared.tool, arguments)
+                guard = Guardrails(Policy(**snapshot.guardrail_policy) if snapshot.guardrail_policy else BASELINE)
+                try:
+                    result = guard.scan(_mock_tool_result(prepared.tool, arguments), "tool_output",
+                                        free_text=lambda path: path in (("note",), ("message",)))
+                except GuardrailBlocked as exc:
+                    await _insert_event(conn, run_id, "approval.resolved", resolution)
+                    await _write_findings(conn, run_id, guard)
+                    await _finish_locked(conn, run_id, "failed", _failure_payload(exc))
+                    return None
+                await _write_findings(conn, run_id, guard)
                 await conn.execute(
                     """INSERT INTO runtime.workflow_tool_executions (run_id, execution_key, result)
                        VALUES ($1, $2, $3::jsonb)""",
@@ -650,8 +686,8 @@ async def _claim_workflow_resume(run_id: str, *, reconcile: bool = False):
             return owner, snapshot, result
 
 
-def _schedule_worker(worker, run_id: str, body, owner: UUID) -> None:
-    task = asyncio.create_task(_with_lease(worker, run_id, body, owner))
+def _schedule_worker(worker, run_id: str, body, owner: UUID, policy: Policy = BASELINE) -> None:
+    task = asyncio.create_task(_with_lease(worker, run_id, body, owner, policy))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
 
@@ -662,7 +698,8 @@ async def _dispatch_workflow_resume(run_id: str, *, reconcile: bool = False) -> 
         return
     owner, snapshot, result = claimed
     body = StartRunBody(kind="workflow", input=snapshot.input, graph=snapshot.graph, agents=snapshot.agents)
-    _schedule_worker(partial(_run_builder_worker, resume=(snapshot, result)), run_id, body, owner)
+    policy = Policy(**snapshot.guardrail_policy) if snapshot.guardrail_policy else BASELINE
+    _schedule_worker(partial(_run_builder_worker, resume=(snapshot, result)), run_id, body, owner, policy)
 
 
 async def _run_worker(run_id: str, task_input: str, *, owner: UUID) -> None:
@@ -681,7 +718,7 @@ async def _run_worker(run_id: str, task_input: str, *, owner: UUID) -> None:
     except TerminalWriteError:
         logger.exception("Could not persist outcome for run: %s", run_id)
     except Exception as exc:
-        logger.exception("Governed-agent run failed: %s", run_id)
+        logger.error("Governed-agent run failed: %s", run_id)
         try:
             await finish(run_id, "failed", _failure_payload(exc))
         except WorkerLeaseLost:
@@ -702,7 +739,10 @@ async def _run_builder_worker(
 
             assert body.graph is not None
             if resume is None:
-                await emit(run_id, "workflow.source", {"python": workflow_source(body.graph, body.agents)})
+                guard = current_guardrails()
+                await emit(run_id, "workflow.source", {
+                    "python": workflow_source(body.graph, body.agents, policy=guard.policy if guard else BASELINE),
+                })
             await execute_workflow(
                 run_id,
                 body.input,
@@ -729,7 +769,7 @@ async def _run_builder_worker(
     except TerminalWriteError:
         logger.exception("Could not persist outcome for run: %s", run_id)
     except Exception as exc:
-        logger.exception("Builder run failed: %s", run_id)
+        logger.error("Builder run failed: %s", run_id)
         try:
             await finish(run_id, "failed", _failure_payload(exc))
         except WorkerLeaseLost:
@@ -748,7 +788,7 @@ async def start_run(request: Request) -> dict:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             "input must be a JSON object with a non-empty input (maximum 5000 characters)",
-        ) from exc
+        ) from None
 
     pool = await _require_pool()
     run_id = f"run_{uuid4().hex}"
@@ -772,23 +812,37 @@ async def start_run(request: Request) -> dict:
                     if existing["request_digest"] != digest:
                         raise HTTPException(409, "Request ID already belongs to a different run request")
                     return {"run_id": existing["id"], "status": existing["status"]}
+            policy = await read_policy(conn, claims["ws"])
+            guard = Guardrails(policy)
             try:
+                data = body.model_dump(mode="json")
+                data.pop("request_id")
+                body = StartRunBody.model_validate({
+                    **guard.scan(data, "admission", free_text=free_workflow_text),
+                    "request_id": body.request_id,
+                })
                 if body.spec is not None:
                     validate_hosted_agent(body.spec)
                 if body.kind == "workflow":
                     if body.graph is None:
                         raise ValueError("a workflow run needs a graph")
                     body.graph, body.agents = normalize_hosted_workflow(body.graph, body.agents)
+            except GuardrailBlocked as exc:
+                raise HTTPException(422, {"code": "guardrail_blocked", "category": exc.category,
+                                          "message": str(exc)}) from None
+            except ValidationError:
+                raise HTTPException(422, "Workflow fields are invalid after safety checks.") from None
             except ValueError as exc:
-                raise HTTPException(422, str(exc)) from exc
+                raise HTTPException(422, str(exc)) from None
             await _reserve_admission(
                 conn, claims["ws"], daily_limit, settings.max_active_runs, settings.max_active_runs_per_workspace,
             )
             await conn.execute(
                 f"""INSERT INTO runtime.runs
-                       (id, workspace_id, user_id, demo, status, model, worker_id, lease_until)
-                   VALUES ($1, $2::uuid, $3::uuid, $4, 'queued', $5, $6, {_LEASE_EXPIRY_SQL})""",
+                       (id, workspace_id, user_id, demo, status, model, worker_id, lease_until, guardrail_policy)
+                   VALUES ($1, $2::uuid, $3::uuid, $4, 'queued', $5, $6, {_LEASE_EXPIRY_SQL}, $7::jsonb)""",
                 run_id, claims["ws"], claims["sub"], claims["demo"], settings.nvidia_model, owner,
+                json.dumps(policy.snapshot()),
             )
             if body.request_id is not None:
                 await conn.execute(
@@ -799,13 +853,46 @@ async def start_run(request: Request) -> dict:
                 "demo": claims["demo"],
                 "model": settings.nvidia_model,
                 "kind": body.kind,
+                "guardrail_version": policy.version,
+                "guardrail_revision": policy.revision,
             })
+            await _write_findings(conn, run_id, guard)
 
     if body.kind == "workflow" or body.spec is not None:
-        _schedule_worker(_run_builder_worker, run_id, body, owner)
+        _schedule_worker(_run_builder_worker, run_id, body, owner, policy)
     else:
-        _schedule_worker(_run_worker, run_id, body.input, owner)
+        _schedule_worker(_run_worker, run_id, body.input, owner, policy)
     return {"run_id": run_id, "status": "queued"}
+
+
+@router.get("/workspace-guardrails")
+async def workspace_guardrails(request: Request) -> JSONResponse:
+    claims = _claims_from_request(request, purpose="policy:read")
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        policy = await read_policy(conn, claims["ws"])
+        summary = await policy_summary(conn, claims["ws"]) if claims.get("include_summary") is True else {}
+    return JSONResponse({**policy.snapshot(), **summary}, headers={"Cache-Control": "private, no-store"})
+
+
+@router.put("/workspace-guardrails")
+async def update_workspace_guardrails(request: Request) -> JSONResponse:
+    claims = _claims_from_request(request, purpose="policy:write")
+    try:
+        body = await _read_bounded_json(request, 1024)
+        if not isinstance(body, dict) or set(body) != {"pii_mode", "require_refund_approval", "revision"}:
+            raise ValueError
+        proposed = Policy(**body)
+    except (TypeError, ValueError, RecursionError):
+        raise HTTPException(422, "Invalid workspace policy settings") from None
+    pool = await _require_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", _ADMISSION_LOCK)
+            result = await change_policy(conn, claims["ws"], claims["sub"], proposed)
+    if result is None:
+        raise HTTPException(409, "Workspace policy has changed; reload its settings")
+    return JSONResponse(result.snapshot(), headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/run-requests/{request_id}")
@@ -834,13 +921,13 @@ async def run_source(run_id: str, request: Request) -> PlainTextResponse:
         pool = await _require_pool()
         async with pool.acquire() as conn:
             source = await conn.fetchval(
-            """SELECT events.payload ->> 'python'
-               FROM runtime.run_events AS events
-               JOIN runtime.runs AS runs ON runs.id = events.run_id
-               WHERE runs.id = $1 AND runs.workspace_id = $2::uuid
-                 AND runs.user_id = $3::uuid AND events.type = 'workflow.source'
-               ORDER BY events.seq LIMIT 1""",
-            run_id, claims["ws"], claims["sub"],
+                """SELECT events.payload ->> 'python'
+                   FROM runtime.run_events AS events
+                   JOIN runtime.runs AS runs ON runs.id = events.run_id
+                   WHERE runs.id = $1 AND runs.workspace_id = $2::uuid
+                     AND runs.user_id = $3::uuid AND events.type = 'workflow.source'
+                   ORDER BY events.seq LIMIT 1""",
+                run_id, claims["ws"], claims["sub"],
             )
         if not source:
             raise HTTPException(404, "source not found")
@@ -1021,17 +1108,12 @@ async def run_events(run_id: str, request: Request) -> StreamingResponse:
 
 
 @router.post("/approvals/{approval_id}", openapi_extra=_body_schema(ApprovalBody))
-async def resolve_approval(approval_id: str, request: Request) -> dict:
+async def resolve_approval(approval_id: str, request: Request):
     claims = _claims_from_request(request, expected_demo="governed-agent")
     try:
         body = ApprovalBody.model_validate(await _read_bounded_json(request, 8 * 1024))
-    except ValidationError as exc:
-        raise HTTPException(422, [
-            {**error, "loc": ["body", *error["loc"]]}
-            for error in exc.errors(include_context=False, include_url=False)
-        ]) from exc
-    except (ValueError, RecursionError) as exc:
-        raise HTTPException(422, "invalid approval JSON") from exc
+    except (ValueError, RecursionError):
+        raise HTTPException(422, "invalid approval JSON") from None
     if body.decision not in {"approved", "edited", "rejected"}:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid decision")
     if body.decision == "edited" and body.arguments is None:
@@ -1076,12 +1158,22 @@ async def resolve_approval(approval_id: str, request: Request) -> dict:
                     arguments = json.loads(arguments)
                 if body.decision == "edited":
                     try:
-                        arguments = validate_tool_arguments(approval["tool"], body.arguments or {})
-                    except (ValueError, ValidationError) as exc:
+                        saved = await conn.fetchval("SELECT guardrail_policy FROM runtime.runs WHERE id = $1", run_id)
+                        guard = Guardrails(Policy(**json.loads(saved)) if saved is not None else BASELINE)
+                        try:
+                            arguments = guard.scan(body.arguments or {}, "approval_edit")
+                        except GuardrailBlocked as exc:
+                            await _write_findings(conn, run_id, guard)
+                            # Return so the finding commits and the decision stays pending.
+                            return JSONResponse({
+                                "detail": {"code": "guardrail_blocked", "category": exc.category, "message": str(exc)},
+                            }, status_code=422)
+                        arguments = validate_tool_arguments(approval["tool"], arguments)
+                    except (ValueError, ValidationError):
                         raise HTTPException(
                             status.HTTP_422_UNPROCESSABLE_CONTENT,
-                            f"invalid tool arguments: {exc}",
-                        ) from exc
+                            "invalid tool arguments",
+                        ) from None
 
                 await conn.execute(
                     """UPDATE runtime.approvals

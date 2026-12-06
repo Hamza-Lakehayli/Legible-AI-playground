@@ -1,5 +1,7 @@
 import asyncio
+import json
 import os
+import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -10,7 +12,63 @@ import pytest
 
 from app import runs
 from app.main import app
-from tests.test_runs import _async_value
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from tests.test_runs import _async_value, _auth, _b64, _token
+
+
+def test_policy_is_purpose_limited_and_pinned_on_admission(monkeypatch):
+    url = os.environ.get("LEGIBLE_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("Set LEGIBLE_TEST_DATABASE_URL to a migrated disposable database")
+    assert urlsplit(url).path == "/legible_test"
+
+    async def scenario():
+        pool = await asyncpg.create_pool(url, min_size=1, max_size=5)
+        key = Ed25519PrivateKey.generate()
+        workspace, other, actor = (str(uuid4()) for _ in range(3))
+        monkeypatch.setattr(runs, "get_pool", lambda: _async_value(pool))
+        monkeypatch.setattr(runs, "get_settings", lambda: SimpleNamespace(
+            runtime_token_public_key=_b64(key.public_key().public_bytes_raw()), nvidia_model="fixture",
+            max_active_runs=8, max_active_runs_per_workspace=3,
+        ))
+        monkeypatch.setattr(runs, "_schedule_worker", lambda *args: None)
+        cached = _auth(_token(key, workspace, sub=actor))
+
+        def grant(purpose, scope=workspace):
+            now = int(time.time())
+            return _auth(_token(key, scope, sub=actor, purpose=purpose, aud="legible-runtime",
+                                iat=now, exp=now + 30))
+
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://runtime") as client:
+                first_body = {"input": "First", "request_id": str(uuid4())}
+                first = await client.post("/runs", headers=cached, json=first_body)
+                assert first.status_code == 201
+                settings = {"pii_mode": "block", "require_refund_approval": True, "revision": 0}
+                assert (await client.put("/workspace-guardrails", headers=cached, json=settings)).status_code == 403
+                assert (await client.post("/runs", headers=grant("policy:write"), json=first_body)).status_code == 403
+                results = await asyncio.gather(*(client.put(
+                    "/workspace-guardrails", headers=grant("policy:write"), json=settings,
+                ) for _ in range(2)))
+                assert sorted(result.status_code for result in results) == [200, 409]
+                other_policy = await client.get("/workspace-guardrails", headers=grant("policy:read", other))
+                assert other_policy.json()["revision"] == 0
+                repeat = await client.post("/runs", headers=cached, json=first_body)
+                assert repeat.json() == first.json()
+                second = await client.post("/runs", headers=cached, json={"input": "Second"})
+                assert second.status_code == 201
+                for result, expected in [(first, 0), (second, 1)]:
+                    stored = await pool.fetchval("SELECT guardrail_policy FROM runtime.runs WHERE id = $1",
+                                                 result.json()["run_id"])
+                    assert json.loads(stored)["revision"] == expected
+                assert await pool.fetchval("SELECT sum(runs) FROM runtime.usage_daily WHERE workspace_id = $1::uuid",
+                                           workspace) == 2
+        finally:
+            for table in ("workspace_guardrail_changes", "workspace_guardrails", "runs", "usage_daily"):
+                await pool.execute(f"DELETE FROM runtime.{table} WHERE workspace_id = $1::uuid", workspace)
+            await pool.close()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("case", [

@@ -10,6 +10,7 @@ import pytest
 
 from app import builder
 from app.builder import AgentSpec, WorkflowGraph
+from app.guardrails import Policy
 from app.workflow_source import workflow_source
 
 
@@ -17,8 +18,11 @@ def _export_python():
     return os.environ.get("LEGIBLE_EXPORT_PYTHON", sys.executable)
 
 
-@pytest.mark.parametrize(("answer", "exit_code"), [("y", 0), ("n", 1)])
-def test_copied_workflow_runs_with_local_approval(tmp_path, answer, exit_code):
+@pytest.mark.parametrize(("task", "answer", "exit_code"), [
+    ("Refund order 4821", "y", 0), ("Refund order 4821", "n", 1),
+    ("Test synthetic-export@example.test", "y", 1),
+])
+def test_copied_workflow_runs_with_local_approval(tmp_path, task, answer, exit_code):
     graph = WorkflowGraph.model_validate({
         "nodes": [
             {"id": "start", "type": "start"},
@@ -27,7 +31,7 @@ def test_copied_workflow_runs_with_local_approval(tmp_path, answer, exit_code):
                 "type": "tool",
                 "config": {
                     "tool": "orders.refund",
-                    "approval": "ask",
+                    "approval": "auto",
                     "arguments": {"order_id": "4821", "amount": "49.90"},
                 },
             },
@@ -39,7 +43,7 @@ def test_copied_workflow_runs_with_local_approval(tmp_path, answer, exit_code):
         ],
     })
     script = tmp_path / "workflow.py"
-    source = workflow_source(graph, {})
+    source = workflow_source(graph, {}, policy=Policy(pii_mode="block", require_refund_approval=True))
     script.write_text(source, encoding="utf-8")
     snapshot = {}
     exec(compile(source, str(script), "exec"), snapshot)
@@ -48,12 +52,16 @@ def test_copied_workflow_runs_with_local_approval(tmp_path, answer, exit_code):
     result = subprocess.run(
         [_export_python(), str(script)],
         cwd=tmp_path,
-        input=f"Refund order 4821\n{answer}\n",
+        input=f"{task}\n{answer}\n",
         capture_output=True,
         text=True,
         timeout=30,
     )
     assert result.returncode == exit_code, result.stderr
+    if "@" in task:
+        assert "Approve?" not in result.stdout
+        assert "guardrail blocked" in result.stderr and task not in result.stderr
+        return
     assert "Approve?" in result.stdout
     if exit_code:
         assert "not executed" in result.stderr

@@ -13,6 +13,7 @@ from typing import Any, Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
+from .guardrails import GuardrailBlocked, current_guardrails
 from .model_requests import ModelRequestCancelled
 
 from .demos.governed_agent import (
@@ -164,6 +165,7 @@ class WorkflowContinuation(BaseModel):
     elapsed: float = Field(ge=0, allow_inf_nan=False)
     prepared: PreparedTool
     agent: AgentContinuation | None = None
+    guardrail_policy: dict | None = None
 
 
 class _WorkflowPaused(Exception):
@@ -434,11 +436,13 @@ async def execute_workflow(
 
             async def save_pause(prepared: dict, agent: AgentContinuation | None = None) -> None:
                 execution_key = f"{steps}:{agent.tool_calls if agent else 0}"
+                guard = current_guardrails()
                 await pause(WorkflowContinuation(
                     graph=graph, agents=agents, input=state["input"], last=state["last"],
                     node_id=node.id, steps=steps, tokens_in=tokens_in, tokens_out=tokens_out,
                     elapsed=time.monotonic() - started,
                     prepared=PreparedTool(**prepared, execution_key=execution_key), agent=agent,
+                    guardrail_policy=guard.policy.snapshot() if guard else None,
                 ))
                 raise _WorkflowPaused
 
@@ -544,6 +548,9 @@ async def execute_workflow(
         )
     except _WorkflowPaused:
         return
+    except GuardrailBlocked as exc:
+        await _finish(run_id, "failed", {"code": "guardrail_blocked", "message": str(exc)},
+                      emit, set_status, finish)
     except ModelRequestCancelled:
         await _finish(run_id, "cancelled", {
             "message": "The run was cancelled while waiting for the model.",
@@ -567,7 +574,7 @@ async def execute_workflow(
     except Exception as exc:  # surfaced in the trace, never swallowed
         from .model_requests import ModelRequestError
 
-        logger.exception("Workflow run failed: %s", run_id)
+        logger.error("Workflow run failed: %s", run_id)
         await _finish(
             run_id,
             "failed",

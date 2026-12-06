@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .builder import AgentSpec, WorkflowGraph
 from .config import get_settings
+from .guardrails import BASELINE, Policy
 
 _APP = Path(__file__).resolve().parent
 
@@ -56,7 +57,7 @@ zstandard==0.25.0
 
 @lru_cache
 def _workflow_modules() -> str:
-    paths = ("builder.py", "config.py", "db.py", "demos/governed_agent.py", "model_requests.py")
+    paths = ("builder.py", "config.py", "db.py", "demos/governed_agent.py", "guardrails.py", "model_requests.py")
     modules = []
     for path in paths:
         lines = (_APP / path).read_text(encoding="utf-8").splitlines(keepends=True)
@@ -64,7 +65,7 @@ def _workflow_modules() -> str:
     return "\n".join(modules)
 
 
-def workflow_source(graph: WorkflowGraph, agents: dict[str, AgentSpec]) -> str:
+def workflow_source(graph: WorkflowGraph, agents: dict[str, AgentSpec], *, policy: Policy = BASELINE) -> str:
     settings = get_settings()
     # Only execution settings needed for parity. Credentials and hosted URLs
     # are never read into the artifact; the local process supplies its own key.
@@ -74,6 +75,7 @@ def workflow_source(graph: WorkflowGraph, agents: dict[str, AgentSpec]) -> str:
         "model": settings.nvidia_model,
         "fallback_model": settings.fallback_model,
         "budget": settings.model_request_budget_seconds,
+        "guardrails": policy.snapshot(),
     }, indent=2)
     manifest = "\n".join(f"    {line!r}" for line in spec.splitlines(keepends=True))
     return f'''# Legible workflow snapshot. Python 3.13.
@@ -102,6 +104,8 @@ async def run_local():
     spec = json.loads(MANIFEST)
     from app.builder import AgentSpec, WorkflowGraph, execute_workflow
     from app.config import get_settings
+    from app.guardrails import GuardrailBlocked, Guardrails, Policy, enforcement
+    from langsmith import tracing_context
 
     settings = get_settings()
     settings.nvidia_model = spec["model"]
@@ -144,7 +148,13 @@ async def run_local():
     task = input("Workflow input: ").strip()
     if not 1 <= len(task) <= 5000:
         raise SystemExit("Enter a workflow input of 1–5000 characters.")
-    await execute_workflow(run_id, task, graph, agents, emit, set_status, local_approval=approve)
+    guard = Guardrails(Policy(**spec["guardrails"]))
+    try:
+        with enforcement(guard), tracing_context(enabled=False):
+            task = guard.scan(task, "admission", free_text=lambda _: True)
+            await execute_workflow(run_id, task, graph, agents, emit, set_status, local_approval=approve)
+    except GuardrailBlocked as exc:
+        print(str(exc), file=sys.stderr)
     return outcome
 
 
