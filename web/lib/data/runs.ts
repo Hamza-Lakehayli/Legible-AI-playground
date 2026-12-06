@@ -10,6 +10,7 @@ import { runs as runtimeRuns } from "@/lib/db/runtime-read";
  */
 export type RuntimeRun = {
   id: string;
+  userId: string;
   demo: string;
   status: string;
   tokensIn: number;
@@ -21,6 +22,7 @@ export type RuntimeRun = {
 export async function getRun(
   runId: string,
   workspaceId: string,
+  authorId?: string,
 ): Promise<RuntimeRun | null> {
   const db = getDb();
   if (!db) return null;
@@ -29,7 +31,8 @@ export async function getRun(
     .select()
     .from(runtimeRuns)
     .where(
-      and(eq(runtimeRuns.id, runId), eq(runtimeRuns.workspaceId, workspaceId)),
+      and(eq(runtimeRuns.id, runId), eq(runtimeRuns.workspaceId, workspaceId),
+        authorId ? eq(runtimeRuns.userId, authorId) : undefined),
     )
     .limit(1);
 
@@ -46,6 +49,7 @@ export async function listRuns(
   return db
     .select({
       id: runtimeRuns.id,
+      userId: runtimeRuns.userId,
       demo: runtimeRuns.demo,
       status: runtimeRuns.status,
       tokensIn: runtimeRuns.tokensIn,

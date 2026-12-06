@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
+import Link from "next/link";
 import { ScrollText } from "lucide-react";
 import { requireSession } from "@/lib/session";
 import { getWorkspaceForUser } from "@/lib/data/workspace";
@@ -53,7 +54,13 @@ export default async function RunsPage() {
               <tbody className="divide-y divide-line">
                 {runs.map((run) => (
                   <tr key={run.id}>
-                    <td className="px-6 py-3 font-mono text-xs">{run.id}</td>
+                    <td className="px-6 py-3">
+                      <p className="font-mono text-xs">{run.id}</p>
+                      {run.userId === session.user.id && /^run_[a-f0-9]{32}$/.test(run.id) && (
+                        <Link className="mt-1 inline-block text-xs text-accent-ink underline"
+                          href={`/dashboard/runs/${run.id}/source`}>View recorded Python</Link>
+                      )}
+                    </td>
                     <td className="px-6 py-3">{run.demo}</td>
                     <td className="px-6 py-3 font-mono text-xs">{run.status}</td>
                     <td className="px-6 py-3 font-mono text-xs text-muted">
