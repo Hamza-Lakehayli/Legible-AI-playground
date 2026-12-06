@@ -780,7 +780,6 @@ function FlowAppInner() {
   }, [graph.nodes, graph.edges]);
 
   const showCode = editorTab === "code";
-  const source = session.events.findLast((event) => event.type === "workflow.source")?.payload.python;
 
   return (
     <main id="playground-main" tabIndex={-1} aria-label="Workflow playground" className="flex h-dvh min-h-0 flex-col overflow-hidden bg-page outline-none" onFocusCapture={history.onFocusCapture} onBlurCapture={history.onBlurCapture}>
@@ -911,7 +910,7 @@ function FlowAppInner() {
           tabIndex={0}
           className="min-h-0 flex-1 overflow-auto p-4"
         >
-          {showCode && <CodePanel source={typeof source === "string" ? source : undefined} runId={session.runId} starting={session.busy && !session.runId} />}
+          {showCode && <CodePanel key={session.runId ?? (session.busy ? "starting" : "saved")} runId={session.runId} starting={session.busy && !session.runId} />}
         </section>
       <div
         id="workflow-panel-canvas"

@@ -27,7 +27,7 @@ export default function AboutPage() {
           </p>
           <p>
             The canvas is open to explore. Sign in to run a workflow, inspect its output
-            and usage, and copy the Python source recorded for that run.
+            and usage. Revealing the run’s recorded Python is reserved for Pro.
           </p>
         </div>
 

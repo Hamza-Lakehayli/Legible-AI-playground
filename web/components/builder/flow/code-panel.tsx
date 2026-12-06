@@ -1,84 +1,79 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Button } from "@/components/ui/button";
-import { createRunClient, LAST_WORKFLOW_SOURCE_RUN } from "@/lib/run-client";
+import { useEffect, useRef, useState } from "react";
+import { Button, ButtonLink } from "@/components/ui/button";
+import { createRunClient, LAST_WORKFLOW_SOURCE_RUN, SourceAccessError } from "@/lib/run-client";
 
-export function CodePanel({ source, runId, starting }: {
-  source?: string;
+export function CodePanel({ runId, starting }: {
   runId: string | null;
   starting: boolean;
 }) {
   const [client] = useState(() => createRunClient());
-  const [savedRunId] = useState(() =>
-    typeof window === "undefined" ? null : sessionStorage.getItem(LAST_WORKFLOW_SOURCE_RUN),
-  );
+  const [savedRunId] = useState(() => {
+    try {
+      return typeof window === "undefined" ? null : sessionStorage.getItem(LAST_WORKFLOW_SOURCE_RUN);
+    } catch {
+      return null;
+    }
+  });
   const id = runId ?? (starting ? null : savedRunId);
-  const [loaded, setLoaded] = useState<{ id: string; source?: string; error?: string }>();
-  const [attempt, setAttempt] = useState(0);
-  const [feedback, setFeedback] = useState<{ source: string; message: string }>();
-  const snapshot = loaded?.id === id ? loaded : undefined;
-  const python = source ?? snapshot?.source;
+  const [python, setPython] = useState<string>();
+  const [feedback, setFeedback] = useState("");
+  const [pending, setPending] = useState(false);
+  const [locked, setLocked] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
 
-  useEffect(() => {
-    // Active runs receive their source in the stream. Only restore a saved
-    // run when there is no current run or new start in flight.
-    if (!id || runId || starting || source) return;
+  async function reveal(copy: boolean) {
+    if (!id || pending) return;
+    request.current?.abort();
     const controller = new AbortController();
-    void client.readWorkflowSource(id, controller.signal).then(
-      (source) => {
-        if (!controller.signal.aborted) setLoaded({ id, source });
-      },
-      (error: unknown) => {
-        if (controller.signal.aborted) return;
-        const message = error instanceof TypeError
-          ? "The runtime is unreachable. Try again."
-          : error instanceof Error ? error.message : "Could not load the source.";
-        setLoaded({ id, error: message });
-      },
-    );
-    return () => controller.abort();
-  }, [attempt, client, id, runId, source, starting]);
+    request.current = controller;
+    setFeedback("");
+    setPending(true);
+    setLocked(false);
+    try {
+      const text = await client.readWorkflowSource(id, controller.signal);
+      if (controller.signal.aborted) return;
+      setPython(text);
+      if (copy) {
+        await navigator.clipboard.writeText(text);
+        if (!controller.signal.aborted) setFeedback("Python copied.");
+      }
+    } catch (reason) {
+      if (controller.signal.aborted) return;
+      setPython(undefined);
+      setLocked(reason instanceof SourceAccessError && reason.status === 403);
+      setFeedback(reason instanceof SourceAccessError ? reason.message : "Could not reveal or copy the source. Try again.");
+    } finally {
+      if (!controller.signal.aborted) setPending(false);
+    }
+  }
 
   if (!python) {
     return (
       <div className="space-y-2 text-sm text-muted">
         <p role="status">
-          {snapshot?.error ?? (runId
-            ? "Waiting for this run’s source. Older runs may not contain a snapshot."
-            : starting || id ? "Loading workflow source…"
-              : "Run a workflow to see the exact Python and configuration used by the runtime.")}
+          {pending ? "Checking access…" : feedback || "Recorded Python is a Pro feature."}
         </p>
-        {snapshot?.error && (
-          <Button variant="secondary" onClick={() => {
-            setLoaded(undefined);
-            setAttempt((value) => value + 1);
-          }}>Retry</Button>
-        )}
+        {!id && <p>Run a workflow to create a source snapshot.</p>}
+        {id && <Button disabled={pending} variant="secondary" onClick={() => void reveal(false)}>Reveal Python</Button>}
+        {locked && <ButtonLink href="/pricing" variant="secondary">View plans</ButtonLink>}
       </div>
     );
-  }
-
-  async function copyPython(python: string) {
-    try {
-      await navigator.clipboard.writeText(python);
-      setFeedback({ source: python, message: "Python copied." });
-    } catch {
-      setFeedback({ source: python, message: "Clipboard access failed. Select and copy the code manually." });
-    }
   }
 
   return (
     <div className="mx-auto max-w-4xl space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-lg font-semibold">Python from this run</h2>
-        <Button className="min-h-11" onClick={() => void copyPython(python)}>Copy Python</Button>
+        <Button disabled={pending} className="min-h-11" onClick={() => void reveal(true)}>Copy Python</Button>
       </div>
       <p className="text-sm text-muted">
         This snapshot uses the run’s workflow and Python modules. Edits to the canvas
         appear here after a new run. Local input, provider configuration, and model responses can differ.
       </p>
-      <p role="status" className="text-sm text-muted">{feedback?.source === python ? feedback.message : ""}</p>
+      <p role="status" className="text-sm text-muted">{pending ? "Checking access…" : feedback}</p>
       <details className="rounded-panel border border-line px-3">
         <summary className="cursor-pointer py-3 text-sm font-medium">Run locally</summary>
         <p className="text-sm text-muted">

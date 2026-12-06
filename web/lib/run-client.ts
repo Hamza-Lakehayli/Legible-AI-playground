@@ -20,6 +20,17 @@ export class RuntimeTokenError extends Error {
   }
 }
 
+export class SourceAccessError extends Error {
+  constructor(readonly status: number) {
+    super({
+      401: "Sign in to view this run’s source.",
+      403: "Recorded Python is a Pro feature.",
+      404: "This run has no available source snapshot.",
+      429: "Too many source requests. Try again shortly.",
+    }[status] ?? "The runtime could not load the source. Try again.");
+  }
+}
+
 export class RunCapacityError extends Error {
   constructor() {
     super("Runtime is at capacity. Try again shortly.");
@@ -92,16 +103,11 @@ export function createRunClient(request: typeof fetch = fetch) {
       return body.run_id;
     },
     async readWorkflowSource(runId: string, signal: AbortSignal): Promise<string> {
-      const auth = await this.issueToken();
       const response = await request(
-        `${auth.runtimeUrl.replace(/\/$/, "")}/runs/${encodeURIComponent(runId)}/source`,
-        { headers: { Authorization: `Bearer ${auth.token}` }, signal, cache: "no-store" },
+        `/api/playground/runs/${encodeURIComponent(runId)}/source`,
+        { signal, cache: "no-store" },
       );
-      if (response.status === 401 || response.status === 403) {
-        throw new Error("Sign in again to view this run’s source.");
-      }
-      if (response.status === 404) throw new Error("This run has no available source snapshot.");
-      if (!response.ok) throw new Error("The runtime could not load the source. Try again.");
+      if (!response.ok) throw new SourceAccessError(response.status);
       return response.text();
     },
     async createRun(auth: RuntimeToken, body: Record<string, unknown>): Promise<string> {

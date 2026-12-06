@@ -151,9 +151,15 @@ export function useRunSession(buildBody: (input: string) => Record<string, unkno
         }
       },
       onEvent: (event) => {
+        if (event.type === "workflow.source") return;
         setEvents((current) => [...current, event]);
-        if (event.type === "workflow.source") {
+        if (event.type === "workflow.source_available") {
           sawSource = true;
+          try {
+            sessionStorage.setItem(LAST_WORKFLOW_SOURCE_RUN, id);
+          } catch {
+            // The active run ID can still be used to request the source.
+          }
         } else if (event.type === "approval.required") {
           const payload = event.payload;
           const nextApproval = {

@@ -11,22 +11,22 @@ async function verifyProductionJourney(current) {
   for (const width of [1440, 390]) {
     const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
     try {
-      await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: base });
       await verify(await context.newPage(), width);
     } finally {
       await context.close();
     }
   }
-  return "1440px and 390px: public pages, returning signup, pending approval, result/usage/evaluation, and exact read-only Code/clipboard passed.";
+  return "1440px and 390px: public pages, returning signup, pending approval, result/usage/evaluation, and Free Code lock passed.";
 
   async function verify(page, width) {
     page.setDefaultTimeout(12000);
     const issues = [];
     let starts = 0;
     let decisions = 0;
+    let sourceReads = 0;
     page.on("pageerror", (error) => issues.push(error.message));
     page.on("console", (message) => {
-      if (message.type() === "error" && !/the server responded with a status of (401|404)/i.test(message.text())) {
+      if (message.type() === "error" && !/the server responded with a status of (401|403|404)/i.test(message.text())) {
         issues.push(message.text());
       }
     });
@@ -37,6 +37,7 @@ async function verifyProductionJourney(current) {
       const { pathname } = new URL(request.url());
       if (request.method() === "POST" && pathname === "/runs") starts++;
       if (request.method() === "POST" && pathname.startsWith("/approvals/")) decisions++;
+      if (request.method() === "GET" && pathname.endsWith("/source")) sourceReads++;
     });
 
     const main = page.getByRole("main");
@@ -151,29 +152,21 @@ async function verifyProductionJourney(current) {
     await deck.getByText("Refund demo checks · expected branch: yes", { exact: true }).waitFor();
 
     const code = page.getByRole("tab", { name: "Code", exact: true });
-    const generated = page.locator('pre[aria-label="Generated Python"]');
     await code.click();
-    await generated.waitFor();
-    const expected = await generated.textContent();
-    check(expected?.includes("execute_workflow"), "Recorded Python missing");
+    const reveal = page.getByRole("button", { name: "Reveal Python", exact: true });
+    await reveal.waitFor();
+    check(sourceReads === 0, "Source was prefetched");
+    const denied = page.waitForResponse((response) =>
+      response.request().method() === "GET" && new URL(response.url()).pathname.endsWith("/source"));
+    await reveal.click();
+    const denial = await denied;
+    check(denial.status() === 403 && (await denial.json()).code === "paid_feature_required", "Free source was not denied");
+    await page.getByRole("link", { name: "View plans" }).waitFor();
+    check(await page.getByRole("button", { name: "Copy Python" }).count() === 0, "Free run exposed copy");
     await page.reload();
-    const reloadedSource = page.waitForResponse((response) =>
-      response.request().method() === "GET" && /^\/runs\/[^/]+\/source$/.test(new URL(response.url()).pathname));
-    if (!(await generated.isVisible())) await code.click();
-    const response = await reloadedSource;
-    check(response.ok() && await response.text() === expected, "Restored source differs from the original run");
-    await page.evaluate((source) => {
-      const write = navigator.clipboard.writeText.bind(navigator.clipboard);
-      navigator.clipboard.writeText = (value) => {
-        if (value !== source) throw new Error("Copy did not pass exact source to the clipboard");
-        return write(value);
-      };
-    }, expected);
-    await page.getByRole("button", { name: "Copy Python" }).click();
-    await page.getByText("Python copied.", { exact: true }).waitFor();
-    const copied = await page.evaluate(() => navigator.clipboard.readText());
-    check(copied === expected || copied.replaceAll("\r\n", "\n") === expected,
-      "Clipboard content differed beyond native line endings");
+    await code.click();
+    await reveal.waitFor();
+    check(sourceReads === 1, "Source was prefetched after reload");
     check(starts === 1 && decisions === 1, "The journey repeated a run or approval");
 
     await go("/dashboard/runs", "Runs");

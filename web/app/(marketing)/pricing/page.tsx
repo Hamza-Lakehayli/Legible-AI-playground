@@ -36,7 +36,7 @@ export default function PricingPage() {
           <ul className="mt-5 list-disc space-y-2 border-t border-line pt-5 pl-5 text-sm/6 text-muted">
             <li>Explore the visual editor without signing in.</li>
             <li>Run up to {FREE_RUNS_PER_DAY} workflows per day per signed-in workspace.</li>
-            <li>Review approvals, inspect results, and copy recorded Python source.</li>
+            <li>Review approvals, inspect results, and run the built-in evaluation.</li>
           </ul>
           <div className="mt-6 flex flex-wrap items-center gap-3">
             <Suspense fallback={<PlaygroundEntryLink variant="primary">Open Playground</PlaygroundEntryLink>}>
@@ -45,7 +45,7 @@ export default function PricingPage() {
           </div>
         </section>
 
-        <p className="mt-6 text-sm/6 text-muted">Paid plans are not available yet.</p>
+        <p className="mt-6 text-sm/6 text-muted">Recorded Python is reserved for Pro. Paid plans are not available yet.</p>
         <div className="mt-10 border-t border-line pt-6">
           <h2 className="text-lg font-semibold">Consulting scopes</h2>
           <p className="mt-1 text-sm/6 text-muted">See examples of what an audit, architecture review, or build sprint might include.</p>
