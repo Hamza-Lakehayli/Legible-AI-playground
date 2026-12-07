@@ -959,6 +959,8 @@ async def start_run(request: Request) -> dict:
                                                   tools=tools, overrides=overrides)
                     binding = await playable_binding(conn, settings, binding)
                 except ProviderRateLimited as exc:
+                    if exc.retry_at is None:
+                        raise HTTPException(429, exc.public()) from None
                     now = await conn.fetchval("SELECT clock_timestamp()")
                     wait = max(1, math.ceil((exc.retry_at - now).total_seconds()))
                     raise HTTPException(429, exc.public(), headers={"Retry-After": str(wait)}) from None

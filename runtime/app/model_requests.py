@@ -7,7 +7,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 import httpx
@@ -43,9 +43,12 @@ class ProviderCapacityUnavailable(ProviderUnavailable):
 
 
 class ProviderRateLimited(ProviderUnavailable):
-    def __init__(self, retry_at: datetime | None):
-        self.retry_at = retry_at
-        super().__init__("The provider is rate limiting requests. Try again after the retry window.")
+    def __init__(self, deadline: datetime | Literal["indefinite"] | None):
+        self.retry_at = deadline if isinstance(deadline, datetime) else None
+        message = ("The provider is rate limiting requests. This route needs operator clearance before retrying."
+                   if deadline == "indefinite" else
+                   "The provider is rate limiting requests. Try again after the retry window.")
+        super().__init__(message)
 
     def public(self):
         return {"code": "provider_rate_limited", "message": str(self),
@@ -61,7 +64,7 @@ class DispatchTarget:
     authorize: Callable[[int], Awaitable[tuple[str | None, Any]]]
     override: bool = False
     handoff: Callable[[Any], AbstractAsyncContextManager[str]] | None = None
-    record_rate_limit: Callable[[str | None], Awaitable[datetime]] | None = None
+    record_rate_limit: Callable[[str | None], Awaitable[datetime | Literal["indefinite"]]] | None = None
 
 
 inference_targets: ContextVar[tuple[DispatchTarget, ...] | None] = ContextVar("inference_targets", default=None)
