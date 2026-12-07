@@ -255,13 +255,13 @@ def _authority(pool, run_id, owner, binding, route, *, secondary=False):
     async def authorize(max_tokens):
         settings = get_settings()
         _require_confirmed_route(settings, binding, route, secondary=secondary)
-        await _require_no_cooldown(pool, _cooldown_key(binding, route))
         if binding.mode == "hosted_free":
             secret = settings.hosted_provider_keys.get(route.provider_id)
             if not secret:
                 raise ProviderUnavailable("The Legible model connection is unavailable.")
             hold = await reserve_attempt(pool, settings, run_id, owner, route.model_id, max_tokens, route=route)
             return secret, hold
+        await _require_no_cooldown(pool, _cooldown_key(binding, route))
         if not settings.byok_enabled or binding.connection is None or binding.generation is None:
             raise ProviderUnavailable("The pinned BYOK connection is unavailable.")
         async with pool.acquire() as conn:

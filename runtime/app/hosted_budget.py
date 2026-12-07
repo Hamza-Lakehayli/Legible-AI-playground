@@ -4,7 +4,8 @@ from dataclasses import dataclass
 from datetime import timedelta, timezone
 from uuid import UUID, uuid4
 
-from .model_requests import HostedBudgetError, ProviderCapacityUnavailable
+from .model_requests import HostedBudgetError, ProviderCapacityUnavailable, ProviderRateLimited
+from .provider_cooldowns import active_cooldown, cooldown_scope, lock_hosted_cooldown
 from .providers import Price, hosted_price
 
 BUDGET_LOCK = 0x4C454749424C4511
@@ -147,6 +148,14 @@ async def reserve_attempt(pool, settings, run_id, owner, model, requested_max_to
             await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", BUDGET_LOCK)
             if await conn.fetchval("SELECT billing_safe FROM runtime.admission_control") is not True:
                 raise HostedBudgetError(_RECONCILIATION_MESSAGE)
+            if route is not None:
+                cooldown = cooldown_scope("hosted_free", route)
+                # The 429 writer never takes BUDGET_LOCK. Reservation and cooldown
+                # publication are ordered by the account lock until commit.
+                await lock_hosted_cooldown(conn, cooldown)
+                retry_at = await active_cooldown(conn, cooldown)
+                if retry_at is not None:
+                    raise ProviderRateLimited(retry_at)
             scope = await conn.fetchrow(
                 """SELECT workspace_id, clock_timestamp() AS now
                    FROM runtime.runs WHERE id=$1 AND worker_id=$2 AND lease_until > clock_timestamp()
