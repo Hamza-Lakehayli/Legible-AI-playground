@@ -208,7 +208,7 @@ def test_queued_cooldown_stops_hold_and_send(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_rewrap_busy_does_not_block_an_unrelated_disconnect(monkeypatch):
+def test_rewrap_busy_does_not_block_an_unrelated_disconnect(monkeypatch, capsys):
     async def scenario():
         async with admission_fixture(monkeypatch, rewrap_db=True) as (pool, client, signed, settings, ws, _, _):
             assert not await pool.fetchval("SELECT EXISTS(SELECT 1 FROM runtime.provider_connections)")
@@ -219,12 +219,25 @@ def test_rewrap_busy_does_not_block_an_unrelated_disconnect(monkeypatch):
             async with pool.acquire() as handoff, pool.acquire() as rotation:
                 async with handoff.transaction():
                     await handoff.fetchrow("SELECT id FROM runtime.provider_connections WHERE id=$1 FOR SHARE", UUID(first["id"]))
-                    assert await asyncio.wait_for(rewrap.rewrap_batch(rotation, settings), 3) == 1
-                    assert await asyncio.wait_for(rewrap.rewrap_batch(rotation, settings), 3) == 0
+                    assert await asyncio.wait_for(rewrap.run_rewrap(rotation, settings), 3) == 2
+                    incomplete = capsys.readouterr()
+                    assert not incomplete.out and "1 still need rotation" in incomplete.err and CANARY not in incomplete.err
                     response = await client.delete(f"/provider-connections/{other['id']}",
                                                    headers=signed("providers:revoke", connection=other["id"]))
                     assert response.status_code == 200
-                assert await rewrap.rewrap_batch(rotation, settings) == 1
+                async with pool.acquire() as other_worker:
+                    counts = await asyncio.gather(*(rewrap.rewrap_batch(conn, settings)
+                                                    for conn in (rotation, other_worker)))
+                assert sorted(counts) == [0, 1]
+                assert await rewrap.run_rewrap(rotation, settings) == 0
+                row = await rotation.fetchrow("SELECT * FROM runtime.provider_connections WHERE id=$1", UUID(first["id"]))
+                scope = provider_connections.CredentialScope(str(ws), str(row["owner_id"]), "openai", first["id"],
+                                                            first["generation"])
+                assert row["generation"] == first["generation"] and row["key_version"] == "v2"
+                assert provider_connections.decrypt_key(settings, scope, row) == CANARY
+                assert await rotation.fetchval("SELECT state FROM runtime.provider_connections WHERE id=$1",
+                                               UUID(other["id"])) == "revoked"
+                assert await rewrap.run_rewrap(rotation, settings.model_copy(update={"byok_key_version": "missing"})) == 1
                 assert not await rotation.fetchval(
                     "SELECT EXISTS(SELECT 1 FROM runtime.provider_connections WHERE workspace_id=$1 AND key_version='v1')", ws
                 )
