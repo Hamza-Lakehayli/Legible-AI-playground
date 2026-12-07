@@ -11,6 +11,7 @@ export function isProvider(value: unknown): value is ProviderId {
 export type ProviderRoute = {
   provider_id: ProviderId; model_id: string; funding_mode: FundingMode;
   tools: boolean; disclosure: string; upstream: string | null; protocol: "openai_chat";
+  consent_revision?: string;
 };
 export type ProviderConnection = {
   id: string; provider_id: ProviderId; generation: number;
@@ -23,5 +24,8 @@ export type ProviderAllowances = {
 };
 export type InferenceSelection = {
   funding_mode: FundingMode;
-  model_selection?: { provider_id: ProviderId; model_id: string; connection_id?: string; connection_generation?: number };
+  model_selection?: {
+    provider_id: ProviderId; model_id: string; connection_id?: string; connection_generation?: number;
+    consent_revisions?: Record<string, string>;
+  };
 };

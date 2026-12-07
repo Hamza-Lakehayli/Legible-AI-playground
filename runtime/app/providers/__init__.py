@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from hashlib import sha256
+import json
 from typing import Literal, NotRequired, TypedDict
 import re
 
@@ -92,6 +94,13 @@ class Route(BaseModel):
     def key(self) -> str:
         return f"{self.provider_id}:{self.model_id}"
 
+    @property
+    def consent_revision(self) -> str:
+        fields = ("v1", self.provider_id, self.model_id, self.revision,
+                  self.upstream if self.provider_id == "openrouter" else None,
+                  self.serving_name, self.disclosure)
+        return "v1:" + sha256(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
     def eligible(self, funding: Funding) -> bool:
         if self.status != "approved" or self.expires_at.tzinfo is None or self.expires_at <= datetime.now(timezone.utc):
             return False
@@ -112,7 +121,8 @@ class Route(BaseModel):
     def public(self, funding: Funding) -> dict:
         return {"provider_id": self.provider_id, "model_id": self.model_id, "funding_mode": funding,
                 "tools": self.supports_tools, "disclosure": self.disclosure,
-                 "upstream": self.serving_name, "protocol": "openai_chat"}
+                 "upstream": self.serving_name, "protocol": "openai_chat",
+                 **({"consent_revision": self.consent_revision} if funding == "byok" else {})}
 
 
 def hosted_price(settings, model, route=None):
