@@ -71,6 +71,30 @@ async function verifyBYOK(current) {
       await funding.selectOption("byok");
       await page.getByRole("combobox", { name: /^Workflow model/ }).selectOption(`${provider}:fixture-${provider}`);
       await consent.check();
+      const catalogue = "**/api/providers/catalog";
+      const newDisclosure = "New synthetic recipient disclosure.";
+      const changeRecipient = async (route) => {
+        const response = await route.fetch();
+        const json = await response.json();
+        const selected = json.routes.find((entry) => entry.provider_id === provider && entry.funding_mode === "byok");
+        Object.assign(selected, { disclosure: newDisclosure, upstream: "Alternate synthetic upstream",
+          consent_revision: `v1:${"b".repeat(64)}` });
+        await route.fulfill({ response, json });
+      };
+      async function refreshCatalogue() {
+        const fetched = page.waitForResponse(catalogue);
+        await picker.locator("summary").click();
+        await openPicker();
+        await fetched;
+      }
+      await page.route(catalogue, changeRecipient);
+      await refreshCatalogue();
+      await picker.getByText(new RegExp(newDisclosure.replace(".", "\\."))).first().waitFor();
+      await verifyNeedsConsent();
+      await page.unroute(catalogue, changeRecipient);
+      await refreshCatalogue();
+      await picker.getByText(new RegExp(newDisclosure.replace(".", "\\."))).first().waitFor({ state: "hidden" });
+      await consent.check();
       const a = await exportGraph();
       if (!a || Object.keys(a.inferencePreference).sort().join(",") !== "funding_mode,model_id,provider_id") {
         throw new Error("Workflow export did not contain only portable funding intent");

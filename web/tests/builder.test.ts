@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   agentCardSchema,
   collectAgents,
@@ -13,7 +13,7 @@ import {
   type WorkflowNode,
 } from "@/lib/builder/schema";
 import { TEMPLATE_WORKFLOW } from "@/lib/builder/templates";
-import { exportBundle, importBundle } from "@/lib/builder/store";
+import { exportBundle, getGraphDraftSnapshot, importBundle, saveGraphDraft } from "@/lib/builder/store";
 
 function node(
   id: string,
@@ -284,6 +284,32 @@ describe("runtime payloads", () => {
 });
 
 describe("bundle import", () => {
+  it("saves and round-trips an unfinished tool without allowing execution", () => {
+    const stored = new Map<string, string>();
+    vi.stubGlobal("window", { localStorage: {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+    } });
+    try {
+      const bundle = JSON.stringify({ version: 1, graphs: [{
+        ...TEMPLATE_WORKFLOW, nodes: [...TEMPLATE_WORKFLOW.nodes,
+          { id: "unfinished-tool", type: "tool", position: { x: 0, y: 0 }, config: { tool: "" } }],
+      }] });
+      const imported = importBundle(bundle, { graphs: [] });
+      expect(imported.ok).toBe(true);
+      if (!imported.ok) return;
+      const graph = imported.graphs[0];
+      expect(graph.nodes.some((node) => node.type === "tool" && node.config.tool === undefined)).toBe(true);
+      expect(saveGraphDraft(graph)).toBe(true);
+      expect(getGraphDraftSnapshot()).toEqual(graph);
+      expect(importBundle(exportBundle([graph]), { graphs: [] })).toMatchObject({ ok: true, graphs: [graph] });
+      expect(validateWorkflow(graph)).toContain(
+        expect.stringContaining("has no tool selected"),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
   it("round-trips portable funding without exporting a connection or consent", () => {
     const preference = { funding_mode: "byok", provider_id: "openai", model_id: "fixture" } as const;
     const text = exportBundle([{ ...TEMPLATE_WORKFLOW, inferencePreference: {
