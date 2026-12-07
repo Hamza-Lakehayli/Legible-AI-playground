@@ -148,7 +148,7 @@ describe("RunDetailsPanel", () => {
          onShowNode: vi.fn(),
         funding: { mode: "hosted_free", model: "", options: [], overrides: [], loading: false,
           refresh: vi.fn(), setConsent: vi.fn(), consent: false, selection: undefined, chosen: undefined,
-          connection: undefined, allowances: undefined, unavailable: false },
+          connection: undefined, allowances: undefined, unavailable: false, disclosures: [], canConfirm: false },
         onPreference: vi.fn(),
       }),
     );

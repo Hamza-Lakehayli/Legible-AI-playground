@@ -602,8 +602,12 @@ function FlowAppInner() {
     setSelection(null);
   }, [selection, setGraph, setSelection, setRunFocusNodeId]);
 
+  const nodeModels = graph.nodes.flatMap((node) => {
+    const model = node.type === "agent" ? node.config.agent?.model : node.type === "llm" ? node.config.model : null;
+    return model ? [model] : [];
+  });
   const funding = useFundingSelection(`${graph.id}:${workflowEpoch}`, graph.inferencePreference,
-    graph.nodes.some((node) => Boolean(node.config.agent?.tools.length)));
+    graph.nodes.some((node) => Boolean(node.config.agent?.tools.length)), nodeModels);
   const session = useRunSession((input) => {
     if (funding.selection === null) throw new Error("Confirm an available model and funding source before running.");
     return { kind: "workflow", input, graph: toRuntimeGraph(graph),

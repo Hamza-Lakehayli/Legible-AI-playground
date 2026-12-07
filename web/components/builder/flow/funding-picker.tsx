@@ -27,7 +27,9 @@ async function readFunding(workflow: string, signal: AbortSignal): Promise<Fundi
     allowances: counters.value, unavailable: catalogue.unavailable || owned.unavailable || counters.unavailable };
 }
 
-export function useFundingSelection(workflow: string, preference: InferencePreference | undefined, tools: boolean) {
+export function useFundingSelection(
+  workflow: string, preference: InferencePreference | undefined, tools: boolean, nodeModels: string[],
+) {
   const [data, setData] = useState<FundingData>();
   const [confirmed, setConfirmed] = useState<string | null>(null);
   const request = useRef<AbortController | null>(null);
@@ -56,7 +58,18 @@ export function useFundingSelection(workflow: string, preference: InferencePrefe
   const connection = mode === "byok" && chosen ? current?.connections.find(
     (item) => item.provider_id === chosen.provider_id && item.check_status !== "invalid",
   ) : undefined;
-  const consentKey = connection ? JSON.stringify([workflow, mode, model, connection.id, connection.generation]) : null;
+  const keys = mode === "byok" && chosen ? [...new Set([model, ...nodeModels])].sort() : [];
+  const disclosures = keys.flatMap((key) => {
+    const route = options.find((candidate) => keyFor(candidate) === key && candidate.provider_id === chosen?.provider_id);
+    const revision = route?.consent_revision;
+    return route && revision ? [{ ...route, consent_revision: revision }] : [];
+  });
+  const receipts = disclosures.length > 0 && disclosures.length === keys.length
+    ? Object.fromEntries(disclosures.map((route) => [keyFor(route), route.consent_revision]))
+    : null;
+  const consentKey = connection && receipts
+    ? JSON.stringify([workflow, mode, model, connection.id, connection.generation, receipts])
+    : null;
   if (confirmed !== null && confirmed !== consentKey) setConfirmed(null);
   const consent = consentKey !== null && consentKey === confirmed;
   const allowances = current?.allowances;
@@ -73,11 +86,13 @@ export function useFundingSelection(workflow: string, preference: InferencePrefe
       funding_mode: mode,
       ...(chosen ? { model_selection: {
         provider_id: chosen.provider_id, model_id: chosen.model_id,
-        ...(connection ? { connection_id: connection.id, connection_generation: connection.generation } : {}),
+        ...(connection && receipts ? { connection_id: connection.id, connection_generation: connection.generation,
+          consent_revisions: receipts } : {}),
       } } : {}),
     };
   }
   return { mode, model, options, chosen, connection, allowances, consent, selection, refresh,
+    disclosures, canConfirm: consentKey !== null,
     loading: !current, unavailable: current?.unavailable,
     setConsent: (value: boolean) => setConfirmed(value ? consentKey : null),
     overrides: chosen ? options.filter((route) => route.provider_id === chosen.provider_id) : [] };
@@ -90,7 +105,8 @@ export interface FundingPickerProps {
 }
 
 export function FundingPicker({ disabled, funding, onPreference }: FundingPickerProps) {
-  const { mode, model, options, chosen, connection, allowances, consent, setConsent, refresh, loading, unavailable } = funding;
+  const { mode, model, options, chosen, connection, allowances, consent, setConsent, refresh, loading, unavailable,
+    disclosures, canConfirm } = funding;
   function choose(preference: InferencePreference) {
     setConsent(false);
     onPreference(preference);
@@ -140,10 +156,25 @@ export function FundingPicker({ disabled, funding, onPreference }: FundingPicker
           <div className="space-y-1 sm:col-span-2">
             <ButtonLink href="/dashboard/providers" variant="secondary" size="sm">Manage AI provider connections</ButtonLink>
             <p className="text-muted">{connection ? "Active connection selected." : "Choose a model from a connected provider."}</p>
+            {disclosures.length > 0 && (
+              <ul id="byok-disclosures" className="max-h-28 space-y-1 overflow-y-auto text-muted" tabIndex={0}
+                aria-label="Provider disclosures">
+                {disclosures.map((route) => (
+                  <li key={keyFor(route)}>
+                    <strong>{providerNames[route.provider_id]} · {route.model_id}{route.upstream ? ` via ${route.upstream}` : ""}</strong>
+                    {" — "}{route.disclosure}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {connection && !canConfirm && (
+              <p role="status" className="text-muted">Review unavailable model disclosures or reselect unresolved node models.</p>
+            )}
             <label className="flex items-start gap-2">
-              <input type="checkbox" checked={consent} disabled={!connection}
+              <input type="checkbox" checked={consent} disabled={!canConfirm}
+                aria-describedby={disclosures.length ? "byok-disclosures" : undefined}
                 onChange={(event) => setConsent(event.target.checked)} />
-              {chosen ? `Use my ${providerNames[chosen.provider_id]} account. ${chosen.disclosure}` : "Use my provider account for this run."}
+              {chosen ? `Use my ${providerNames[chosen.provider_id]} account for this run.` : "Use my provider account for this run."}
             </label>
           </div>
         )}
