@@ -48,13 +48,13 @@ async function verifyBYOK(current) {
           throw new Error("This workflow inherited authorization from a different workflow or key");
         }
       }
-      async function exportGraph() {
+      async function exportGraph(id) {
         const downloaded = page.waitForEvent("download");
         await page.getByRole("button", { name: "Export a JSON bundle" }).click();
         const stream = await (await downloaded).createReadStream();
         let json = "";
         for await (const chunk of stream) json += chunk.toString();
-        return JSON.parse(json).graphs.find((graph) => graph.inferencePreference?.funding_mode === "byok");
+        return JSON.parse(json).graphs.find((graph) => id ? graph.id === id : graph.inferencePreference?.funding_mode === "byok");
       }
       async function importGraph(graph) {
         const chooser = page.waitForEvent("filechooser");
@@ -123,6 +123,55 @@ async function verifyBYOK(current) {
       await verifyNeedsConsent();
       await consent.check();
 
+      const draft = { ...a, id: `unfinished-tool-${width}`, name: "Unfinished tool draft",
+        nodes: [...a.nodes, { id: "disconnected-tool", label: "Draft tool", type: "tool",
+          config: { tool: "orders.lookup" }, position: { x: 390, y: 180 } }] };
+      await importGraph(draft);
+      const openDraftTool = async () => {
+        if (await picker.getAttribute("open") !== null) await picker.locator("summary").click();
+        const toggle = page.getByRole("button", { name: "Outline", exact: true });
+        await toggle.press("Enter");
+        await page.getByRole("complementary", { name: "Workflow outline" })
+          .getByRole("button", { name: /Draft tool/ }).press("Enter");
+        await toggle.press("Enter");
+      };
+      const toolSelect = page.getByRole("combobox", { name: /^Tool/ });
+      await openDraftTool();
+      await toolSelect.selectOption("");
+      await page.getByRole("button", { name: "Save workflow in this browser" }).click();
+      await page.reload();
+      await page.getByRole("button", { name: "Current workflow: Unfinished tool draft" }).waitFor();
+      await openDraftTool();
+      if (await toolSelect.inputValue() !== "" || await run.isEnabled()) {
+        throw new Error("Cleared tool did not persist, or the unfinished workflow became runnable");
+      }
+      // Fail only the download anchor and verify the user can recover.
+      await page.evaluate(() => {
+        const original = HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click = function () {
+          if (this.download === "legible-builders.json") {
+            HTMLAnchorElement.prototype.click = original;
+            throw new Error("fixture download failure");
+          }
+          return original.call(this);
+        };
+      });
+      await page.getByRole("button", { name: "Export a JSON bundle" }).click();
+      const failedExport = page.getByRole("alert").filter({ hasText: "Could not export the bundle" });
+      await failedExport.waitFor();
+      const exportedDraft = await exportGraph(draft.id);
+      await failedExport.waitFor({ state: "hidden" });
+      if (Object.hasOwn(exportedDraft.nodes.find((node) => node.id === "disconnected-tool").config, "tool")) {
+        throw new Error("The exported draft retained a cleared tool");
+      }
+      await importGraph({ ...exportedDraft, id: `round-trip-${width}`, name: "Round-trip tool draft" });
+      await openDraftTool();
+      if (await toolSelect.inputValue() !== "") throw new Error("The imported draft did not retain its cleared tool");
+      await page.getByRole("button", { name: "Current workflow: Round-trip tool draft" }).click();
+      await page.getByRole("button", { name: a.name, exact: true }).click();
+      await verifyNeedsConsent();
+      await consent.check();
+
       const settingsPage = await context.newPage();
       try {
         await settingsPage.goto(`${base}/dashboard/providers`);
@@ -160,6 +209,14 @@ async function verifyBYOK(current) {
           starts[0].model_selection?.provider_id !== provider || starts[0].model_selection?.connection_generation !== 2) {
         throw new Error("The confirmed workflow did not send exactly one current-generation BYOK request");
       }
+      const expectedKey = `${provider}:fixture-${provider}`;
+      const { routes } = await (await page.request.get(`${base}/api/providers/catalog`)).json();
+      const confirmedRoute = routes.find((entry) => entry.funding_mode === "byok"
+        && `${entry.provider_id}:${entry.model_id}` === expectedKey);
+      const receipts = starts[0].model_selection.consent_revisions;
+      if (Object.keys(receipts ?? {}).length !== 1 || receipts[expectedKey] !== confirmedRoute?.consent_revision) {
+        throw new Error("The outbound BYOK start did not carry the confirmed catalogue revision");
+      }
       await page.goto(`${base}/dashboard/runs`);
       await page.getByRole("row").filter({ hasText: "completed" }).first()
         .getByText(provider === "openai" ? /Input: Partially reported: \d+ known/ : "Output: Unknown").waitFor();
@@ -170,5 +227,5 @@ async function verifyBYOK(current) {
       await context.close();
     }
   }
-  return "OpenAI (1440 px) and OpenRouter (390 px): safe BYOK import, switch, reload, replacement, approval, quota and disconnect passed.";
+  return "OpenAI (1440 px) and OpenRouter (390 px): consent refresh, switch, import, reload, replacement, draft export/recovery, approval, quota and disconnect passed.";
 }
