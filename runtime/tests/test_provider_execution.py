@@ -74,7 +74,7 @@ def test_cooldown_store_parses_retry_after_without_early_release():
     assert retry_deadline("Thu, 01 Jan 2026 00:02:00 GMT", now) == now + timedelta(minutes=2)
     assert retry_deadline("0", now) == now + timedelta(seconds=1)
     assert retry_deadline("bad", now) == now + timedelta(minutes=1)
-    assert retry_deadline("9" * 5000, now).year == 9999
+    assert retry_deadline("9" * 5000, now) == "indefinite"
 
 
 def test_cooldown_store_is_monotonic_and_isolated_on_real_database():

@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
+from typing import Annotated
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -15,6 +16,11 @@ from .provider_connections import CredentialScope, active_connection, credential
 from .provider_cooldowns import active_cooldown, cooldown_scope, record_cooldown
 from .providers import Funding, Provider, Route, adapter_for, approved_routes
 
+ConsentRevisions = dict[
+    Annotated[str, Field(pattern=r"^(openai|groq|openrouter):[A-Za-z0-9_.:/-]{1,120}$")],
+    Annotated[str, Field(pattern=r"^v1:[a-f0-9]{64}$")],
+]
+
 
 class ModelSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -22,6 +28,7 @@ class ModelSelection(BaseModel):
     model_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:/-]{1,120}$")
     connection_id: UUID | None = None
     connection_generation: int | None = Field(default=None, strict=True, ge=1, le=2**31 - 1)
+    consent_revisions: ConsentRevisions | None = Field(default=None, max_length=41)
 
 
 class PinnedRoute(BaseModel):
@@ -47,6 +54,7 @@ class RunInference(BaseModel):
     generation: int | None = None
     overrides: list[PinnedRoute] = Field(default_factory=list, max_length=40)
     secondary_only: bool = False
+    consent_revisions: ConsentRevisions | None = Field(default=None, max_length=41)
 
     def public(self):
         return {"funding_mode": self.mode, "routes": [
@@ -91,12 +99,19 @@ async def pin_selection(conn, settings, claims, mode: Funding, selection, *, too
     if mode == "byok":
         if not selection or selection.connection_id is None or selection.connection_generation is None:
             raise ProviderUnavailable("Refresh and confirm the active connection before starting a BYOK run.")
+        primary = available[0]
+        receipts = {key: permitted[key].consent_revision for key in [primary.key, *overrides]}
+        if selection.consent_revisions != receipts:
+            raise ProviderUnavailable("Refresh and confirm the current provider disclosure before starting a BYOK run.")
         row = await active_connection(conn, claims["ws"], claims["sub"], selection.connection_id,
                                       selection.provider_id, selection.connection_generation)
-        return RunInference(mode=mode, routes=[PinnedRoute.from_route(available[0])],
-                            connection=row["id"], generation=row["generation"], overrides=extra)
-    if selection and (selection.connection_id is not None or selection.connection_generation is not None):
-        raise ProviderUnavailable("Legible-funded runs do not accept a user connection.")
+        return RunInference(mode=mode, routes=[PinnedRoute.from_route(primary)],
+                            connection=row["id"], generation=row["generation"], overrides=extra,
+                            consent_revisions=receipts)
+    if selection and any(value is not None for value in (
+        selection.connection_id, selection.connection_generation, selection.consent_revisions,
+    )):
+        raise ProviderUnavailable("Legible-funded runs do not accept user connection or consent fields.")
     # Hosted Auto can change between stateless compatible Wave A chat routes.
     # Explicit selection and BYOK always pin just one route.
     secondary = None if selection else next((r for r in available[1:] if _fallback_allowed(r)), None)
@@ -184,7 +199,7 @@ def dispatch_targets(pool, run_id, owner, binding: RunInference):
         targets.append(DispatchTarget(
             route.model_id, adapter_for(route), route.max_input_tokens, route.max_output_tokens,
             _authority(pool, run_id, owner, binding, route, secondary=secondary), override=override,
-            handoff=_byok_handoff(run_id, owner, _cooldown_key(binding, route)) if binding.mode == "byok" else None,
+            handoff=_byok_handoff(run_id, owner, binding, route) if binding.mode == "byok" else None,
             record_rate_limit=partial(record_cooldown, pool, _cooldown_key(binding, route)),
         ))
     return tuple(targets)
@@ -204,13 +219,24 @@ async def _require_no_cooldown(database, key):
         raise ProviderRateLimited(retry_at)
 
 
-def _byok_handoff(run_id, owner, key):
+def _require_confirmed_route(settings, binding, route, *, secondary=False):
+    if route not in approved_routes(settings, binding.mode) or secondary and not _fallback_allowed(route):
+        raise ProviderUnavailable("The pinned provider route is unavailable.")
+    if binding.consent_revisions is not None and binding.consent_revisions.get(route.key) != route.consent_revision:
+        raise ProviderUnavailable("Refresh and confirm the current provider disclosure before starting a BYOK run.")
+
+
+def _byok_handoff(run_id, owner, binding, route):
     @asynccontextmanager
     async def handoff(attempt):
         async def check(conn):
             if not await conn.fetchrow(_OWNED_RUN, run_id, owner):
                 raise ProviderUnavailable("The run no longer owns permission to call the model.")
-            await _require_no_cooldown(conn, key)
+            await _require_no_cooldown(conn, _cooldown_key(binding, route))
+            settings = get_settings()
+            if not settings.byok_enabled:
+                raise ProviderUnavailable("The pinned BYOK connection is unavailable.")
+            _require_confirmed_route(settings, binding, route)
 
         started = False
         try:
@@ -228,8 +254,7 @@ def _byok_handoff(run_id, owner, key):
 def _authority(pool, run_id, owner, binding, route, *, secondary=False):
     async def authorize(max_tokens):
         settings = get_settings()
-        if route not in approved_routes(settings, binding.mode) or secondary and not _fallback_allowed(route):
-            raise ProviderUnavailable("The pinned provider route is unavailable.")
+        _require_confirmed_route(settings, binding, route, secondary=secondary)
         await _require_no_cooldown(pool, _cooldown_key(binding, route))
         if binding.mode == "hosted_free":
             secret = settings.hosted_provider_keys.get(route.provider_id)
