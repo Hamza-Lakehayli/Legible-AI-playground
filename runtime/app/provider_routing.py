@@ -89,8 +89,8 @@ async def pin_selection(conn, settings, claims, mode: Funding, selection, *, too
         raise ProviderUnavailable("Confirm an explicit workflow model and rebind older model preferences to that provider.")
     extra = [PinnedRoute.from_route(permitted[key]) for key in overrides if key != available[0].key]
     if mode == "byok":
-        if not selection or selection.connection_id is None:
-            raise ProviderUnavailable("Choose an active connection before starting a BYOK run.")
+        if not selection or selection.connection_id is None or selection.connection_generation is None:
+            raise ProviderUnavailable("Refresh and confirm the active connection before starting a BYOK run.")
         row = await active_connection(conn, claims["ws"], claims["sub"], selection.connection_id,
                                       selection.provider_id, selection.connection_generation)
         return RunInference(mode=mode, routes=[PinnedRoute.from_route(available[0])],

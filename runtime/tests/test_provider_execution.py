@@ -517,7 +517,8 @@ def test_funding_ledgers_and_credential_handoff_on_real_database(monkeypatch):
                 assert (await client.post("/provider-connections", headers=grant, json={"api_key": CANARY})).status_code == 409
                 foreign_list = await client.get("/provider-connections", headers=signed("providers:list", who=outsider))
                 assert foreign_list.json() == {"connections": []}
-                selection = {"provider_id": "openai", "model_id": "fixture-chat", "connection_id": connection}
+                selection = {"provider_id": "openai", "model_id": "fixture-chat", "connection_id": connection,
+                             "connection_generation": saved.json()["generation"]}
                 request = {**run_body, "funding_mode": "byok", "model_selection": selection, "request_id": str(uuid4())}
                 stale = await client.post("/runs", headers=signed(), json={
                     **request, "model_selection": {**selection, "connection_generation": 2},
@@ -628,7 +629,8 @@ def test_funding_ledgers_and_credential_handoff_on_real_database(monkeypatch):
                 async with main.lifespan(main.app):
                     incomplete = await client.post("/runs", headers=signed(), json={
                         **guarded, "request_id": str(uuid4()),
-                        "model_selection": {**selection, "connection_id": new.json()["id"]},
+                         "model_selection": {**selection, "connection_id": new.json()["id"],
+                                             "connection_generation": new.json()["generation"]},
                     })
                     assert incomplete.status_code == 201, incomplete.text
                     resumed_id = incomplete.json()["run_id"]
