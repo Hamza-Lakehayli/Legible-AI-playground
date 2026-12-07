@@ -987,8 +987,11 @@ async def start_run(request: Request) -> dict:
                     run_id, body.request_id, digest,
                 )
             if binding is not None:
+                # Older runtimes can recover hosted runs during a rollback. A real
+                # BYOK receipt must remain present so an older runtime fails closed.
+                omit = {"consent_revisions"} if binding.consent_revisions is None else set()
                 await conn.execute("UPDATE runtime.runs SET inference=$2::jsonb, model=$3 WHERE id=$1",
-                                   run_id, binding.model_dump_json(), binding.routes[0].model_id)
+                                   run_id, binding.model_dump_json(exclude=omit), binding.routes[0].model_id)
             await _insert_event(conn, run_id, "run.started", {
                 "demo": claims["demo"],
                 "model": binding.routes[0].model_id if binding else settings.nvidia_model,

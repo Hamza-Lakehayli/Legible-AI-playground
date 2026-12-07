@@ -542,6 +542,10 @@ def test_funding_ledgers_and_credential_handoff_on_real_database(monkeypatch):
                 hosted = await client.post("/runs", headers=signed(), json={**run_body, "funding_mode": "hosted_free",
                     "model_selection": {"provider_id": "groq", "model_id": "fixture-groq"}})
                 assert hosted.status_code == 201, hosted.text
+                persisted = await pool.fetchval("SELECT inference FROM runtime.runs WHERE id=$1", hosted.json()["run_id"])
+                assert "consent_revisions" not in json.loads(persisted)
+                persisted = await pool.fetchval("SELECT inference FROM runtime.runs WHERE id=$1", started.json()["run_id"])
+                assert json.loads(persisted)["consent_revisions"] == selection["consent_revisions"]
                 assert "run.completed" in await terminal(client, hosted.json()["run_id"])
                 assert calls == [("api.openai.com", "Bearer " + CANARY), ("api.groq.com", "Bearer synthetic-platform-key")]
                 assert tuple(await pool.fetchrow(
