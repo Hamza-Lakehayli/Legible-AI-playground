@@ -302,8 +302,9 @@ describe("bundle import", () => {
       expect(graph.nodes.some((node) => node.type === "tool" && node.config.tool === undefined)).toBe(true);
       expect(saveGraphDraft(graph)).toBe(true);
       expect(getGraphDraftSnapshot()).toEqual(graph);
-      expect(importBundle(exportBundle([graph]), { graphs: [] })).toMatchObject({ ok: true, graphs: [graph] });
-      expect(validateWorkflow(graph)).toContain(
+      const roundTrip = importBundle(exportBundle([graph]), { graphs: [] });
+      expect(roundTrip.ok && roundTrip.graphs).toEqual([graph]);
+      expect(validateWorkflow(graph)).toContainEqual(
         expect.stringContaining("has no tool selected"),
       );
     } finally {

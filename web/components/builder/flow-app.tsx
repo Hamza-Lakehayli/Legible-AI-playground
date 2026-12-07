@@ -701,8 +701,14 @@ function FlowAppInner() {
       ...loadSavedGraphs().filter((item) => item.id !== graph.id),
       graph,
     ];
-    downloadBundle(exportBundle(graphs));
-    setNotice("Bundle downloaded.");
+    try {
+      downloadBundle(exportBundle(graphs));
+      setStorageError(null);
+      setNotice("Bundle downloaded.");
+    } catch {
+      setNotice(null);
+      setStorageError("Could not export the bundle. Check the workflow fields and allow downloads, then try again.");
+    }
   }
 
   async function onImport(event: ChangeEvent<HTMLInputElement>) {

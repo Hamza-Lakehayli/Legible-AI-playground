@@ -221,6 +221,7 @@ export function NodeInspector({
                 <textarea
                   value={String(node.config.input ?? "")}
                   rows={2}
+                  maxLength={4000}
                   onChange={(event) => onNodeConfig({ input: event.target.value })}
                   className={fieldClass}
                 />
@@ -238,6 +239,7 @@ export function NodeInspector({
                 <textarea
                   value={String(node.config.prompt ?? "")}
                   rows={5}
+                  maxLength={4000}
                   onChange={(event) => onNodeConfig({ prompt: event.target.value })}
                   className={monoFieldClass}
                 />
@@ -251,7 +253,7 @@ export function NodeInspector({
                   <select
                     value={String(node.config.tool ?? "")}
                     onChange={(event) =>
-                      onNodeConfig({ tool: event.target.value as NodeConfig["tool"] })
+                      onNodeConfig({ tool: TOOL_IDS.find((tool) => tool === event.target.value) })
                     }
                     className={fieldClass}
                   >
@@ -310,6 +312,7 @@ export function NodeInspector({
                   <Field label="Value">
                     <Input
                       value={String(node.config.value ?? "")}
+                      maxLength={400}
                       onChange={(event) => onNodeConfig({ value: event.target.value })}
                     />
                   </Field>
