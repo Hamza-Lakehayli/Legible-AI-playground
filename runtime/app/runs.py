@@ -894,9 +894,11 @@ async def start_run(request: Request) -> dict:
         if body.funding_mode is None and body.model_selection is None:
             omitted |= {"funding_mode", "model_selection"}
         payload = body.model_dump(mode="json", exclude=omitted)
-        if body.model_selection is not None and body.model_selection.connection_generation is None:
-            # Keep request digests stable for Wave A clients predating the generation fence.
-            payload["model_selection"].pop("connection_generation")
+        if body.model_selection is not None:
+            # Preserve historical digests for the admission-only confirmation fields.
+            for field in ("connection_generation", "consent_revisions"):
+                if payload["model_selection"][field] is None:
+                    payload["model_selection"].pop(field)
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     async with pool.acquire() as conn:

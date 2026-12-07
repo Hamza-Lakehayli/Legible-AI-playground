@@ -518,7 +518,10 @@ def test_funding_ledgers_and_credential_handoff_on_real_database(monkeypatch):
                 foreign_list = await client.get("/provider-connections", headers=signed("providers:list", who=outsider))
                 assert foreign_list.json() == {"connections": []}
                 selection = {"provider_id": "openai", "model_id": "fixture-chat", "connection_id": connection,
-                             "connection_generation": saved.json()["generation"]}
+                             "connection_generation": saved.json()["generation"],
+                             "consent_revisions": {"openai:fixture-chat": Route.model_validate(
+                                 settings.provider_routes[0],
+                             ).consent_revision}}
                 request = {**run_body, "funding_mode": "byok", "model_selection": selection, "request_id": str(uuid4())}
                 stale = await client.post("/runs", headers=signed(), json={
                     **request, "model_selection": {**selection, "connection_generation": 2},
